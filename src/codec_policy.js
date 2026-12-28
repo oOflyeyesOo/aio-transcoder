@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const BROWSER_SAFE_AUDIO = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
 const BROWSER_SAFE_VIDEO = new Set(['h264', 'vp8', 'vp9', 'av1']);
 const TEXT_SUBTITLE_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
+const BITMAP_SUBTITLE_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle']);
 const NATIVE_CLIENT_RE = /(jellyfin|infuse|kodi|mpv|vlc|stremio|okhttp|lavf|dalvik|cfnetwork|exoplayer)/i;
 const BROWSER_UA_RE = /(mozilla\/.*(chrome|firefox|safari|edg|opr))/i;
 const SEGMENT_DURATION = 4;
@@ -80,16 +81,24 @@ function selectBestAudioStream(audioStreams, preferredLangs = ['eng', 'en']) {
 
 function extractSubtitleStreams(streams) {
   if (!Array.isArray(streams)) return [];
-  return streams
-    .filter((s) => s && s.codec_type === 'subtitle' && TEXT_SUBTITLE_CODECS.has(String(s.codec_name || '').toLowerCase()))
-    .map((s) => ({
+  const out = [];
+  for (const s of streams) {
+    if (!s || s.codec_type !== 'subtitle') continue;
+    const codec = String(s.codec_name || '').toLowerCase();
+    const isText = TEXT_SUBTITLE_CODECS.has(codec);
+    const isBitmap = BITMAP_SUBTITLE_CODECS.has(codec);
+    if (!isText && !isBitmap) continue;
+    out.push({
       index: s.index,
-      codec: String(s.codec_name || '').toLowerCase(),
+      codec,
+      isBitmap,
       language: s.tags?.language || 'und',
       title: s.tags?.title || s.tags?.language || `Track ${s.index}`,
       isDefault: Boolean(s.disposition?.default),
       isForced: Boolean(s.disposition?.forced),
-    }));
+    });
+  }
+  return out;
 }
 
 function analyzeStreams(probeJson, { preferredLangs = ['eng', 'en'], allowHevc = false } = {}) {
@@ -102,6 +111,7 @@ function analyzeStreams(probeJson, { preferredLangs = ['eng', 'en'], allowHevc =
   const durationSeconds = Number.isFinite(durationRaw) && durationRaw > 0 ? durationRaw : 0;
   return {
     videoCodec: video?.codec_name || null,
+    videoHeight: Number(video?.height || 0) || 0,
     audioCodec: audio?.codec_name || null,
     audioIndex: Number.isInteger(audio?.index) ? audio.index : null,
     audioLanguage: audio?.tags?.language || null,
@@ -118,6 +128,23 @@ function sanitizeId(raw) {
   const trimmed = raw.trim();
   if (!/^[A-Za-z0-9_.-]{1,128}$/.test(trimmed) || trimmed.includes('..')) return null;
   return trimmed;
+}
+
+function buildMasterPlaylist({ querySuffix, transcodeVideo = false, maxHeight = 0 }) {
+  const lines = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS="avc1.640028,mp4a.40.2"',
+    `index.m3u8?${querySuffix}`,
+  ];
+  if (transcodeVideo && (maxHeight === 0 || maxHeight > 720)) {
+    lines.push(
+      '#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2"',
+      `index.m3u8?${querySuffix}&maxh=720&maxbr=3500k`
+    );
+  }
+  lines.push('');
+  return lines.join('\n');
 }
 
 function buildVodPlaylist(durationSeconds, querySuffix = '', segDuration = SEGMENT_DURATION) {
@@ -148,6 +175,7 @@ function buildFfmpegArgs({
   startSeconds = 0,
   startNumber = 0,
   audioStreamIndex = null,
+  burnSubIndex = null,
   transcodeVideo = false,
   transcodeAudio = true,
   encoderMode = 'libx264',
@@ -156,8 +184,12 @@ function buildFfmpegArgs({
   maxHeight = 0,
   outputDir,
   segDuration = SEGMENT_DURATION,
+  enableProgress = true,
 }) {
   const args = ['-hide_banner', '-loglevel', 'warning'];
+  if (enableProgress) {
+    args.push('-progress', 'pipe:1');
+  }
   if (Number.isFinite(startSeconds) && startSeconds > 0) {
     args.push('-ss', String(Math.floor(startSeconds)));
   }
@@ -165,29 +197,48 @@ function buildFfmpegArgs({
     '-reconnect', '1',
     '-reconnect_streamed', '1',
     '-reconnect_delay_max', '5',
-    '-i', inputUrl,
-    '-map', '0:v:0?',
-    '-map', Number.isInteger(audioStreamIndex) ? `0:${audioStreamIndex}?` : '0:a:0?'
+    '-i', inputUrl
   );
-  if (transcodeVideo) {
-    const scaleFilter = maxHeight > 0 ? `scale=-2:'min(${Math.floor(maxHeight)},ih)'` : null;
-    if (encoderMode === 'vaapi') {
+
+  const hasBurnSub = Number.isInteger(burnSubIndex);
+  const mustEncodeVideo = transcodeVideo || hasBurnSub;
+  if (hasBurnSub) {
+    const scalePart = maxHeight > 0 ? `,scale=-2:'min(${Math.floor(maxHeight)},ih)'` : '';
+    const hdrPart = hdr ? ',zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv' : '';
+    args.push(
+      '-filter_complex', `[0:v:0][0:${burnSubIndex}]overlay=shortest=1${hdrPart}${scalePart},format=yuv420p[vout]`,
+      '-map', '[vout]',
+      '-map', Number.isInteger(audioStreamIndex) ? `0:${audioStreamIndex}?` : '0:a:0?'
+    );
+  } else {
+    args.push(
+      '-map', '0:v:0?',
+      '-map', Number.isInteger(audioStreamIndex) ? `0:${audioStreamIndex}?` : '0:a:0?'
+    );
+  }
+
+  if (mustEncodeVideo) {
+    const scaleFilter = !hasBurnSub && maxHeight > 0 ? `scale=-2:'min(${Math.floor(maxHeight)},ih)'` : null;
+    if (!hasBurnSub && encoderMode === 'vaapi') {
       const vf = ['format=nv12', scaleFilter, 'hwupload'].filter(Boolean).join(',');
       args.push('-vaapi_device', '/dev/dri/renderD128', '-vf', vf, '-c:v', 'h264_vaapi', '-qp', '22');
-    } else if (encoderMode === 'qsv') {
+    } else if (!hasBurnSub && encoderMode === 'qsv') {
       const vf = ['format=nv12', scaleFilter, 'hwupload=extra_hw_frames=16'].filter(Boolean).join(',');
       args.push('-init_hw_device', 'qsv=hw', '-filter_hw_device', 'hw', '-vf', vf, '-c:v', 'h264_qsv', '-global_quality', '22');
-    } else if (encoderMode === 'nvenc') {
+    } else if (!hasBurnSub && encoderMode === 'nvenc') {
       if (scaleFilter) args.push('-vf', scaleFilter);
       args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '22', '-pix_fmt', 'yuv420p');
     } else {
-      const filters = [];
-      if (hdr) {
-        filters.push('zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv');
+      if (!hasBurnSub) {
+        const filters = [];
+        if (hdr) {
+          filters.push('zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv');
+        }
+        if (scaleFilter) filters.push(scaleFilter);
+        filters.push('format=yuv420p');
+        args.push('-vf', filters.join(','));
       }
-      if (scaleFilter) filters.push(scaleFilter);
-      filters.push('format=yuv420p');
-      args.push('-vf', filters.join(','), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22');
+      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22');
     }
     if (maxBitrate && /^\d+[kKmM]$/.test(String(maxBitrate).trim())) {
       const br = String(maxBitrate).trim();
@@ -242,23 +293,51 @@ function rewritePlaybackInfoForBrowser(
     if (Array.isArray(subtitles) && subtitles.length) {
       const existing = Array.isArray(ms.MediaStreams) ? ms.MediaStreams.filter((s) => s.Type !== 'Subtitle') : [];
       for (const sub of subtitles) {
-        existing.push({
-          Type: 'Subtitle',
-          Index: sub.index,
-          Codec: 'vtt',
-          Language: sub.language,
-          DisplayTitle: sub.title,
-          IsDefault: sub.isDefault,
-          IsForced: sub.isForced,
-          IsExternal: true,
-          DeliveryMethod: 'External',
-          DeliveryUrl: `/jellyfin/Videos/${encodeURIComponent(itemId)}/transcode/sub_${sub.index}.vtt?MediaSourceId=${encodeURIComponent(msId)}${keyParam}`,
-        });
+        if (sub.isBitmap) {
+          existing.push({
+            Type: 'Subtitle',
+            Index: sub.index,
+            Codec: sub.codec,
+            Language: sub.language,
+            DisplayTitle: `${sub.title} (Burn-in)`,
+            IsDefault: sub.isDefault,
+            IsForced: sub.isForced,
+            IsExternal: false,
+            DeliveryMethod: 'Encode',
+          });
+        } else {
+          existing.push({
+            Type: 'Subtitle',
+            Index: sub.index,
+            Codec: 'vtt',
+            Language: sub.language,
+            DisplayTitle: sub.title,
+            IsDefault: sub.isDefault,
+            IsForced: sub.isForced,
+            IsExternal: true,
+            DeliveryMethod: 'External',
+            DeliveryUrl: `/jellyfin/Videos/${encodeURIComponent(itemId)}/transcode/sub_${sub.index}.vtt?MediaSourceId=${encodeURIComponent(msId)}${keyParam}`,
+          });
+        }
       }
       ms.MediaStreams = existing;
     }
   }
   return cloned;
+}
+
+function parseProgressChunk(chunk, prev = {}) {
+  const out = { ...prev };
+  for (const line of String(chunk || '').split(/\r?\n/)) {
+    const idx = line.indexOf('=');
+    if (idx <= 0) continue;
+    const k = line.slice(0, idx).trim();
+    const v = line.slice(idx + 1).trim();
+    if (k === 'speed' && v && v !== 'N/A') out.speed = v;
+    else if (k === 'fps' && v && v !== 'N/A') out.fps = Number(v) || out.fps;
+    else if (k === 'out_time_ms' && /^\d+$/.test(v)) out.outSeconds = Math.round(Number(v) / 1000000);
+  }
+  return out;
 }
 
 function signStreamToken(payloadObj, secret) {
@@ -291,6 +370,7 @@ module.exports = {
   analyzeStreams,
   browserSupportsHevc,
   buildFfmpegArgs,
+  buildMasterPlaylist,
   buildVodPlaylist,
   extractSubtitleStreams,
   isBrowserUserAgent,
@@ -298,6 +378,7 @@ module.exports = {
   needsAudioTranscode,
   needsVideoTranscode,
   normalizeLangList,
+  parseProgressChunk,
   rewritePlaybackInfoForBrowser,
   sanitizeId,
   selectBestAudioStream,

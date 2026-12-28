@@ -14,9 +14,11 @@ const {
   analyzeStreams,
   browserSupportsHevc,
   buildFfmpegArgs,
+  buildMasterPlaylist,
   buildVodPlaylist,
   isBrowserUserAgent,
   normalizeLangList,
+  parseProgressChunk,
   rewritePlaybackInfoForBrowser,
   sanitizeId,
   signStreamToken,
@@ -34,12 +36,34 @@ const MAX_BITRATE = process.env.TRANSCODER_MAX_BITRATE || '';
 const MAX_HEIGHT = Number(process.env.TRANSCODER_MAX_HEIGHT || 0) || 0;
 const STREMIO_WEB_ENABLED = String(process.env.TRANSCODER_STREMIO_WEB || 'false').toLowerCase() === 'true';
 const SIGNING_SECRET = process.env.TRANSCODER_SECRET || process.env.SECRET_KEY || '';
+const PROBE_CACHE_TTL_MS = 15 * 60 * 1000;
 const ENCODER_MODE = detectEncoderMode(process.env.TRANSCODER_HWACCEL || 'auto');
 
 fs.mkdirSync(CACHE_ROOT, { recursive: true });
 
 // sessionKey -> session state
 const sessions = new Map();
+// probeCacheKey -> { analysis, expiresAt }
+const probeCache = new Map();
+
+function getCachedProbe(cacheKey) {
+  const hit = probeCache.get(cacheKey);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    probeCache.delete(cacheKey);
+    return null;
+  }
+  return hit.analysis;
+}
+
+function setCachedProbe(cacheKey, analysis) {
+  if (!analysis) return;
+  if (probeCache.size >= 256) {
+    const firstKey = probeCache.keys().next().value;
+    if (firstKey) probeCache.delete(firstKey);
+  }
+  probeCache.set(cacheKey, { analysis, expiresAt: Date.now() + PROBE_CACHE_TTL_MS });
+}
 
 function stopProc(session) {
   try {
@@ -79,7 +103,7 @@ function pruneCacheIfNeeded() {
     let totalBytes = stats.totalBytes;
     if (totalBytes <= CACHE_CAP_BYTES) return;
     stats.entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
-    for (const e of stats.entries) {
+    for (const e of entriesOrEmpty(stats.entries)) {
       if (totalBytes <= CACHE_CAP_BYTES * 0.8) break;
       try {
         fs.unlinkSync(e.full);
@@ -87,6 +111,10 @@ function pruneCacheIfNeeded() {
       } catch (_) {}
     }
   } catch (_) {}
+}
+
+function entriesOrEmpty(list) {
+  return Array.isArray(list) ? list : [];
 }
 
 setInterval(() => {
@@ -112,7 +140,11 @@ function evictOldestIfNeeded() {
   }
 }
 
-function probeUpstreamStream(streamUrl, authHeaders = {}, allowHevc = false) {
+function probeUpstreamStream(streamUrl, authHeaders = {}, allowHevc = false, cacheKey = '') {
+  if (cacheKey) {
+    const cached = getCachedProbe(cacheKey);
+    if (cached) return Promise.resolve(cached);
+  }
   return new Promise((resolve) => {
     const headerLines = Object.entries(authHeaders)
       .filter(([k, v]) => /^(authorization|x-emby-token|x-mediabrowser-token)$/i.test(k) && typeof v === 'string')
@@ -131,7 +163,9 @@ function probeUpstreamStream(streamUrl, authHeaders = {}, allowHevc = false) {
     execFile('ffprobe', args, { timeout: 7000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err || !stdout) return resolve(null);
       try {
-        resolve(analyzeStreams(JSON.parse(stdout), { preferredLangs: PREFERRED_LANGS, allowHevc }));
+        const analysis = analyzeStreams(JSON.parse(stdout), { preferredLangs: PREFERRED_LANGS, allowHevc });
+        if (cacheKey) setCachedProbe(cacheKey, analysis);
+        resolve(analysis);
       } catch (_) {
         resolve(null);
       }
@@ -160,15 +194,19 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
     startSeconds,
     startNumber: startSegment,
     audioStreamIndex: session.audioIndex,
+    burnSubIndex: session.burnSubIndex,
     transcodeVideo: session.transcodeVideo,
     transcodeAudio: session.transcodeAudio,
     encoderMode,
     hdr: session.hdr,
-    maxBitrate: MAX_BITRATE,
-    maxHeight: MAX_HEIGHT,
+    maxBitrate: session.maxBitrate || MAX_BITRATE,
+    maxHeight: session.maxHeight || MAX_HEIGHT,
     outputDir: session.dir,
   });
-  const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  proc.stdout?.on('data', (chunk) => {
+    session.progress = parseProgressChunk(chunk, session.progress);
+  });
   proc.stderr?.on('data', (chunk) => {
     const msg = String(chunk).trim();
     if (msg) console.error(`[transcoder:${session.key}] ${msg}`);
@@ -176,7 +214,6 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
   proc.on('exit', (code) => {
     if (session.proc !== proc) return;
     session.exited = true;
-    // Automatic GPU -> CPU fallback if hardware encoder failed before producing the requested segment
     const segFile = path.join(session.dir, `seg_${String(startSegment).padStart(5, '0')}.ts`);
     if (code && code !== 0 && encoderMode !== 'libx264' && !fs.existsSync(segFile) && !session.fellBackToCpu) {
       console.warn(`[transcoder:${session.key}] Hardware encoder '${encoderMode}' failed (code=${code}); falling back to libx264`);
@@ -197,7 +234,10 @@ function ensureTranscodeSession({
   transcodeVideo,
   transcodeAudio,
   audioIndex = null,
+  burnSubIndex = null,
   hdr = false,
+  maxBitrate = '',
+  maxHeight = 0,
   requestedSegment = 0,
 }) {
   let session = sessions.get(key);
@@ -225,9 +265,13 @@ function ensureTranscodeSession({
     transcodeVideo,
     transcodeAudio,
     audioIndex,
+    burnSubIndex,
     hdr,
+    maxBitrate,
+    maxHeight,
     encoderMode: ENCODER_MODE,
     fellBackToCpu: false,
+    progress: {},
     inputUrl,
     startSegment: requestedSegment,
     exited: false,
@@ -314,7 +358,8 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId) {
       const keyQs = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : '';
       const probeUrl = `${UPSTREAM_URL.origin}/jellyfin/Videos/${encodeURIComponent(itemId)}/stream?MediaSourceId=${encodeURIComponent(msId)}&Static=true${keyQs}`;
       const allowHevc = browserSupportsHevc(deviceProfile, ua);
-      const analysis = await probeUpstreamStream(probeUrl, req.headers, allowHevc);
+      const cacheKey = `${itemId}:${msId}:${allowHevc ? 1 : 0}`;
+      const analysis = await probeUpstreamStream(probeUrl, req.headers, allowHevc, cacheKey);
 
       if (!analysis || (!analysis.transcodeVideo && !analysis.transcodeAudio)) {
         res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
@@ -336,6 +381,7 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId) {
       const headers = { ...upstreamRes.headers };
       delete headers['content-length'];
       delete headers['content-encoding'];
+      delete headers['transfer-encoding'];
       headers['content-type'] = 'application/json; charset=utf-8';
       headers['content-length'] = out.length;
       res.writeHead(200, headers);
@@ -384,21 +430,21 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail) {
   const durationSeconds = Number(parsedUrl.searchParams.get('dur') || 0) || 0;
   const rawAidx = parsedUrl.searchParams.get('aidx');
   const audioIndex = rawAidx !== null && /^\d+$/.test(rawAidx) ? Number(rawAidx) : null;
-  const qs = `MediaSourceId=${encodeURIComponent(msId)}&v=${transcodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durationSeconds > 0 ? `&dur=${encodeURIComponent(durationSeconds)}` : ''}${audioIndex !== null ? `&aidx=${audioIndex}` : ''}${hdr ? '&hdr=1' : ''}${keyQs}`;
-  const sessionKey = `${itemId}_${msId}_v${transcodeVideo ? 1 : 0}_a${transcodeAudio ? 1 : 0}_i${audioIndex ?? 'd'}`;
+  const rawSidx = parsedUrl.searchParams.get('sidx');
+  const burnSubIndex = rawSidx !== null && /^\d+$/.test(rawSidx) ? Number(rawSidx) : null;
+  const qMaxHeight = Number(parsedUrl.searchParams.get('maxh') || 0) || 0;
+  const qMaxBr = parsedUrl.searchParams.get('maxbr') || '';
+  const effectiveHeight = qMaxHeight > 0 ? qMaxHeight : MAX_HEIGHT;
+  const effectiveBr = qMaxBr || MAX_BITRATE;
+  const qs = `MediaSourceId=${encodeURIComponent(msId)}&v=${transcodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durationSeconds > 0 ? `&dur=${encodeURIComponent(durationSeconds)}` : ''}${audioIndex !== null ? `&aidx=${audioIndex}` : ''}${burnSubIndex !== null ? `&sidx=${burnSubIndex}` : ''}${hdr ? '&hdr=1' : ''}${qMaxHeight > 0 ? `&maxh=${qMaxHeight}` : ''}${qMaxBr ? `&maxbr=${encodeURIComponent(qMaxBr)}` : ''}${keyQs}`;
+  const sessionKey = `${itemId}_${msId}_v${transcodeVideo ? 1 : 0}_a${transcodeAudio ? 1 : 0}_i${audioIndex ?? 'd'}_s${burnSubIndex ?? 'n'}_h${effectiveHeight}`;
   if (!sanitizeId(sessionKey)) {
     res.writeHead(400);
     return res.end('Invalid session');
   }
 
   if (tail === 'master.m3u8') {
-    const master = [
-      '#EXTM3U',
-      '#EXT-X-VERSION:3',
-      '#EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS="avc1.640028,mp4a.40.2"',
-      `index.m3u8?${qs}`,
-      '',
-    ].join('\n');
+    const master = buildMasterPlaylist({ querySuffix: qs, transcodeVideo, maxHeight: MAX_HEIGHT });
     res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
     return res.end(master);
   }
@@ -411,7 +457,10 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail) {
       transcodeVideo,
       transcodeAudio,
       audioIndex,
+      burnSubIndex,
       hdr,
+      maxBitrate: effectiveBr,
+      maxHeight: effectiveHeight,
       requestedSegment: 0,
     });
     if (vod) {
@@ -437,7 +486,10 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail) {
       transcodeVideo,
       transcodeAudio,
       audioIndex,
+      burnSubIndex,
       hdr,
+      maxBitrate: effectiveBr,
+      maxHeight: effectiveHeight,
       requestedSegment: segNum,
     });
     const segPath = path.join(session.dir, tail);
@@ -508,15 +560,21 @@ function healthSnapshot() {
     encoderMode: ENCODER_MODE,
     activeJobs: sessions.size,
     maxJobs: MAX_JOBS,
+    probeCacheSize: probeCache.size,
     cacheMb: Math.round(totalBytes / (1024 * 1024)),
     cacheCapMb: Math.round(CACHE_CAP_BYTES / (1024 * 1024)),
     preferredLangs: PREFERRED_LANGS,
+    cpuLoad1m: Number(os.loadavg()[0].toFixed(2)),
+    memFreeMb: Math.round(os.freemem() / (1024 * 1024)),
     jobs: Array.from(sessions.values()).map((s) => ({
       key: s.key,
       encoder: s.encoderMode,
       transcodeVideo: s.transcodeVideo,
       transcodeAudio: s.transcodeAudio,
       startSegment: s.startSegment,
+      speed: s.progress?.speed || null,
+      fps: s.progress?.fps || null,
+      outSeconds: s.progress?.outSeconds || 0,
     })),
   };
 }
@@ -578,4 +636,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createAppServer, healthSnapshot, signStreamToken };
+module.exports = { createAppServer, getCachedProbe, healthSnapshot, setCachedProbe, signStreamToken };

@@ -2,20 +2,36 @@
 
 # aio-transcoder
 
-**Makes movies and shows play smoothly with sound, subtitles, and accurate colors right in your web browser.**
+**A browser-playback helper built specifically for [AIOStreams](https://github.com/Viren070/AIOStreams) and [AIOStreams All-Local](https://github.com/oOflyeyesOo/AIOStreams-All-Local).**
+
+Makes movies and shows from AIOStreams play smoothly with sound, subtitles, and accurate colors right in your web browser.
 
 ![Version](https://img.shields.io/badge/version-v1.2.0-10B981?style=flat-square)
+![For AIOStreams](https://img.shields.io/badge/Built%20for-AIOStreams%20%26%20All--Local-6366F1?style=flat-square)
 ![Container](https://img.shields.io/badge/ghcr.io-aio--transcoder-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![Hardware](https://img.shields.io/badge/HW%20Accel-NVENC%20%7C%20QSV%20%7C%20VAAPI%20%7C%20CPU-7C3AED?style=flat-square)
 
 </div>
 
-Ever hit play in Chrome or Firefox and gotten **no audio**, a **black screen**, **washed-out colors**, or **missing subtitles** — even though the exact same video plays fine in the Stremio or Jellyfin desktop app?
+> **Note:** `aio-transcoder` is **not** a standalone media server like Plex or Jellyfin, and it does not find or host movies. It sits quietly in front of **AIOStreams** so your existing AIOStreams links and built-in Web Player work cleanly in web browsers too.
+
+Ever opened an AIOStreams video in Chrome or Firefox and gotten **no audio**, a **black screen**, **washed-out colors**, or **missing subtitles** — even though the exact same video plays fine in the Stremio or Jellyfin desktop app?
 
 Web browsers can't play every kind of audio and video file on their own. **`aio-transcoder` solves that automatically in the background:**
 
 - **If you're using a desktop, TV, or phone app** (like Stremio Desktop, Jellyfin Media Player, Infuse, or Kodi), it steps out of the way and lets AIOStreams play the original file directly — no extra processing, no quality loss.
 - **If you're watching in a web browser** (Chrome, Firefox, Edge, or Safari), it quietly converts only the parts your browser can't handle as you watch, so playback just works.
+
+---
+
+## Common use cases
+
+- **Watching AIOStreams on a laptop or Chromebook:** Stream directly from AIOStreams' built-in Web Player (`/watch/`) in Chrome, Firefox, Edge, or Safari — even on devices where you can't install desktop apps.
+- **Sharing your AIOStreams server with family & friends:** Give someone a browser link and they can just press play without troubleshooting silent audio tracks, black screens, or missing Blu-ray subtitles.
+- **One server for both TVs and browsers:** Your Apple TV, Shield, Kodi, Infuse, and Stremio Desktop apps still get the untouched original quality from AIOStreams, while browser sessions get automatically converted on the fly.
+- **Smoother playback on slower Wi-Fi or mobile data:** Offers a lighter 720p option alongside full quality so streams don't buffer endlessly when you're away from home.
+- **Optional Stremio Web support:** Can generate signed playback links so browser-based Stremio Web streams benefit from the same audio and video fixes.
+- **Using AIOStreams All-Local:** Already wired in and managed from the Setup Portal — set your graphics card option, preferred language, and bitrate/resolution limits right from **Catalog & playback → Playback & Jellyfin**.
 
 ---
 

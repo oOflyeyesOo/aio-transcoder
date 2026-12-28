@@ -130,6 +130,30 @@ function sanitizeId(raw) {
   return trimmed;
 }
 
+function makeSessionKey({
+  itemId,
+  msId,
+  transcodeVideo = false,
+  transcodeAudio = true,
+  audioIndex = null,
+  burnSubIndex = null,
+  hdr = false,
+  maxHeight = 0,
+  maxBitrate = '',
+}) {
+  const raw = `${itemId}_${msId}_v${transcodeVideo ? 1 : 0}_a${transcodeAudio ? 1 : 0}_i${audioIndex ?? 'd'}_s${burnSubIndex ?? 'n'}_hdr${hdr ? 1 : 0}_h${maxHeight || 0}_b${String(maxBitrate || 'auto').trim().toLowerCase()}`;
+  const clean = sanitizeId(raw);
+  if (clean && clean.length <= 96) return clean;
+  const digest = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24);
+  return `s_${digest}`;
+}
+
+function scaleBitrate(raw, multiplier = 2) {
+  const m = String(raw || '').trim().match(/^(\d+)([kKmM])$/);
+  if (!m) return '';
+  return `${Number(m[1]) * multiplier}${m[2]}`;
+}
+
 function buildMasterPlaylist({ querySuffix, transcodeVideo = false, maxHeight = 0 }) {
   const lines = [
     '#EXTM3U',
@@ -219,30 +243,28 @@ function buildFfmpegArgs({
 
   if (mustEncodeVideo) {
     const scaleFilter = !hasBurnSub && maxHeight > 0 ? `scale=-2:'min(${Math.floor(maxHeight)},ih)'` : null;
+    const hdrFilter = hdr ? 'zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv' : null;
     if (!hasBurnSub && encoderMode === 'vaapi') {
-      const vf = ['format=nv12', scaleFilter, 'hwupload'].filter(Boolean).join(',');
+      const vf = [hdrFilter, 'format=nv12', scaleFilter, 'hwupload'].filter(Boolean).join(',');
       args.push('-vaapi_device', '/dev/dri/renderD128', '-vf', vf, '-c:v', 'h264_vaapi', '-qp', '22');
     } else if (!hasBurnSub && encoderMode === 'qsv') {
-      const vf = ['format=nv12', scaleFilter, 'hwupload=extra_hw_frames=16'].filter(Boolean).join(',');
+      const vf = [hdrFilter, 'format=nv12', scaleFilter, 'hwupload=extra_hw_frames=16'].filter(Boolean).join(',');
       args.push('-init_hw_device', 'qsv=hw', '-filter_hw_device', 'hw', '-vf', vf, '-c:v', 'h264_qsv', '-global_quality', '22');
     } else if (!hasBurnSub && encoderMode === 'nvenc') {
-      if (scaleFilter) args.push('-vf', scaleFilter);
+      const vf = [hdrFilter, scaleFilter, 'format=yuv420p'].filter(Boolean).join(',');
+      if (vf) args.push('-vf', vf);
       args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '22', '-pix_fmt', 'yuv420p');
     } else {
       if (!hasBurnSub) {
-        const filters = [];
-        if (hdr) {
-          filters.push('zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv');
-        }
-        if (scaleFilter) filters.push(scaleFilter);
-        filters.push('format=yuv420p');
+        const filters = [hdrFilter, scaleFilter, 'format=yuv420p'].filter(Boolean);
         args.push('-vf', filters.join(','));
       }
       args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22');
     }
     if (maxBitrate && /^\d+[kKmM]$/.test(String(maxBitrate).trim())) {
       const br = String(maxBitrate).trim();
-      args.push('-maxrate', br, '-bufsize', br);
+      const buf = scaleBitrate(br, 2) || br;
+      args.push('-maxrate', br, '-bufsize', buf);
     }
   } else {
     args.push('-c:v', 'copy');
@@ -269,18 +291,35 @@ function buildFfmpegArgs({
 
 function rewritePlaybackInfoForBrowser(
   payload,
-  { itemId, transcodeVideo, transcodeAudio, durationSeconds = 0, audioIndex = null, hdr = false, subtitles = [], apiKey = '' }
+  {
+    itemId,
+    transcodeVideo,
+    transcodeAudio,
+    durationSeconds = 0,
+    audioIndex = null,
+    requestedAudioIndex = null,
+    requestedSubtitleIndex = null,
+    hdr = false,
+    subtitles = [],
+    apiKey = '',
+  }
 ) {
   if (!payload || !Array.isArray(payload.MediaSources) || !payload.MediaSources.length) {
     return payload;
   }
-  if (!transcodeVideo && !transcodeAudio) {
+  const burnSub = Number.isInteger(requestedSubtitleIndex)
+    ? subtitles.find((s) => s.index === requestedSubtitleIndex && s.isBitmap)
+    : null;
+  const effectiveTranscodeVideo = Boolean(transcodeVideo || burnSub);
+  if (!effectiveTranscodeVideo && !transcodeAudio) {
     return payload;
   }
+  const effectiveAudioIndex = Number.isInteger(requestedAudioIndex) ? requestedAudioIndex : audioIndex;
   const cloned = JSON.parse(JSON.stringify(payload));
   const keyParam = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : '';
   const durParam = durationSeconds > 0 ? `&dur=${encodeURIComponent(durationSeconds.toFixed(3))}` : '';
-  const audParam = Number.isInteger(audioIndex) ? `&aidx=${audioIndex}` : '';
+  const audParam = Number.isInteger(effectiveAudioIndex) ? `&aidx=${effectiveAudioIndex}` : '';
+  const subParam = burnSub ? `&sidx=${burnSub.index}` : '';
   const hdrParam = hdr ? '&hdr=1' : '';
   for (const ms of cloned.MediaSources) {
     const msId = sanitizeId(String(ms.Id || itemId)) || itemId;
@@ -289,7 +328,7 @@ function rewritePlaybackInfoForBrowser(
     ms.SupportsTranscoding = true;
     ms.TranscodingSubProtocol = 'hls';
     ms.TranscodingContainer = 'ts';
-    ms.TranscodingUrl = `/jellyfin/Videos/${encodeURIComponent(itemId)}/transcode/master.m3u8?MediaSourceId=${encodeURIComponent(msId)}&v=${transcodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durParam}${audParam}${hdrParam}${keyParam}`;
+    ms.TranscodingUrl = `/jellyfin/Videos/${encodeURIComponent(itemId)}/transcode/master.m3u8?MediaSourceId=${encodeURIComponent(msId)}&v=${effectiveTranscodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durParam}${audParam}${subParam}${hdrParam}${keyParam}`;
     if (Array.isArray(subtitles) && subtitles.length) {
       const existing = Array.isArray(ms.MediaStreams) ? ms.MediaStreams.filter((s) => s.Type !== 'Subtitle') : [];
       for (const sub of subtitles) {
@@ -340,6 +379,30 @@ function parseProgressChunk(chunk, prev = {}) {
   return out;
 }
 
+function createProgressParser(initial = {}) {
+  let state = { ...initial };
+  let remainder = '';
+  return {
+    push(chunk) {
+      const combined = remainder + String(chunk || '');
+      const lines = combined.split(/\r?\n/);
+      remainder = lines.pop() || '';
+      if (lines.length) state = parseProgressChunk(lines.join('\n'), state);
+      return state;
+    },
+    flush() {
+      if (remainder) {
+        state = parseProgressChunk(remainder, state);
+        remainder = '';
+      }
+      return state;
+    },
+    getState() {
+      return state;
+    },
+  };
+}
+
 function signStreamToken(payloadObj, secret) {
   if (!secret) throw new Error('Signing secret required');
   const body = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
@@ -372,15 +435,18 @@ module.exports = {
   buildFfmpegArgs,
   buildMasterPlaylist,
   buildVodPlaylist,
+  createProgressParser,
   extractSubtitleStreams,
   isBrowserUserAgent,
   isHdrStream,
+  makeSessionKey,
   needsAudioTranscode,
   needsVideoTranscode,
   normalizeLangList,
   parseProgressChunk,
   rewritePlaybackInfoForBrowser,
   sanitizeId,
+  scaleBitrate,
   selectBestAudioStream,
   signStreamToken,
   verifyStreamToken,

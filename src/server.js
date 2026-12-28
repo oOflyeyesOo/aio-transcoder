@@ -16,15 +16,17 @@ const {
   buildFfmpegArgs,
   buildMasterPlaylist,
   buildVodPlaylist,
+  createProgressParser,
   isBrowserUserAgent,
+  makeSessionKey,
   normalizeLangList,
-  parseProgressChunk,
   rewritePlaybackInfoForBrowser,
   sanitizeId,
   signStreamToken,
   verifyStreamToken,
 } = require('./codec_policy');
 
+const SERVICE_VERSION = '1.2.0';
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');
 const CACHE_ROOT = process.env.TRANSCODER_CACHE_DIR || path.join(os.tmpdir(), 'transcode-cache');
@@ -37,6 +39,9 @@ const MAX_HEIGHT = Number(process.env.TRANSCODER_MAX_HEIGHT || 0) || 0;
 const STREMIO_WEB_ENABLED = String(process.env.TRANSCODER_STREMIO_WEB || 'false').toLowerCase() === 'true';
 const SIGNING_SECRET = process.env.TRANSCODER_SECRET || process.env.SECRET_KEY || '';
 const PROBE_CACHE_TTL_MS = 15 * 60 * 1000;
+const VTT_CACHE_TTL_MS = 15 * 60 * 1000;
+const VTT_CACHE_MAX_ENTRIES = 64;
+const VTT_CACHE_MAX_BYTES = 2 * 1024 * 1024;
 const ENCODER_MODE = detectEncoderMode(process.env.TRANSCODER_HWACCEL || 'auto');
 
 fs.mkdirSync(CACHE_ROOT, { recursive: true });
@@ -45,6 +50,129 @@ fs.mkdirSync(CACHE_ROOT, { recursive: true });
 const sessions = new Map();
 // probeCacheKey -> { analysis, expiresAt }
 const probeCache = new Map();
+// vttCacheKey -> { body, expiresAt }
+const vttCache = new Map();
+
+function cleanupOrphanCacheDirs() {
+  try {
+    for (const entry of fs.readdirSync(CACHE_ROOT, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (sessions.has(entry.name)) continue;
+      fs.rmSync(path.join(CACHE_ROOT, entry.name), { recursive: true, force: true });
+    }
+  } catch (_) {}
+}
+
+function getCachedVtt(cacheKey) {
+  const hit = vttCache.get(cacheKey);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    vttCache.delete(cacheKey);
+    return null;
+  }
+  return hit.body;
+}
+
+function setCachedVtt(cacheKey, body) {
+  if (!body || Buffer.byteLength(body, 'utf8') > VTT_CACHE_MAX_BYTES) return;
+  if (vttCache.size >= VTT_CACHE_MAX_ENTRIES) {
+    const firstKey = vttCache.keys().next().value;
+    if (firstKey) vttCache.delete(firstKey);
+  }
+  vttCache.set(cacheKey, { body, expiresAt: Date.now() + VTT_CACHE_TTL_MS });
+}
+
+function formatAuthHeadersForFfmpeg(authHeaders = {}) {
+  return Object.entries(authHeaders)
+    .filter(([k, v]) => /^(authorization|x-emby-token|x-mediabrowser-token)$/i.test(k) && typeof v === 'string')
+    .map(([k, v]) => `${k}: ${v}`)
+    .join('\r\n');
+}
+
+function escapeHtml(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderDashboardHtml(snap) {
+  const pct = snap.cacheCapMb > 0 ? Math.min(100, Math.round((snap.cacheMb / snap.cacheCapMb) * 100)) : 0;
+  const rows = (snap.jobs || []).length
+    ? snap.jobs.map((j) => `<tr><td><code>${escapeHtml(j.key)}</code></td><td>${escapeHtml(j.encoder)}</td><td>${j.transcodeVideo ? 'Video' : 'Copy'} / ${j.transcodeAudio ? 'AAC' : 'Copy'}</td><td>${escapeHtml(j.speed || '—')}</td><td>${escapeHtml(j.fps ?? '—')}</td><td>${escapeHtml(j.outSeconds)}s</td><td>#${escapeHtml(j.startSegment)}</td></tr>`).join('')
+    : '<tr><td colspan="7" class="muted">No active transcode jobs.</td></tr>';
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>aio-transcoder</title>
+<style>
+  :root{color-scheme:dark;--bg:#0b1118;--panel:#121b26;--line:#1f2d3d;--text:#e6edf6;--muted:#8fa2b7;--ok:#10b981;--accent:#60a5fa}
+  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);padding:24px}
+  .wrap{max-width:1040px;margin:0 auto}
+  .top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px;flex-wrap:wrap}
+  h1{font-size:20px;margin:0;display:flex;align-items:center;gap:10px}
+  .pill{font-size:12px;padding:3px 10px;border-radius:999px;background:#0f2a22;color:var(--ok);border:1px solid #1d4d3e}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:20px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+  .label{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+  .val{font-size:22px;font-weight:600;margin-top:4px}
+  .bar{height:6px;background:#1b2836;border-radius:999px;margin-top:8px;overflow:hidden}
+  .bar>span{display:block;height:100%;background:var(--accent);width:${pct}%}
+  table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line);font-size:13px}
+  th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase}
+  tr:last-child td{border-bottom:none}
+  .muted{color:var(--muted)}
+  button{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:12px}
+</style></head>
+<body><div class="wrap">
+  <div class="top">
+    <h1>aio-transcoder <span class="pill" id="enc">${escapeHtml(snap.encoderMode)}</span> <span class="muted" style="font-size:13px">v${escapeHtml(snap.version)}</span></h1>
+    <button type="button" id="toggle-refresh">Auto-refresh: ON</button>
+  </div>
+  <div class="grid">
+    <div class="card"><div class="label">Active Jobs</div><div class="val" id="jobs">${escapeHtml(snap.activeJobs)} / ${escapeHtml(snap.maxJobs)}</div></div>
+    <div class="card"><div class="label">Segment Cache</div><div class="val" id="cache">${escapeHtml(snap.cacheMb)} / ${escapeHtml(snap.cacheCapMb)} MB</div><div class="bar"><span id="cache-bar"></span></div></div>
+    <div class="card"><div class="label">Probe / VTT Cache</div><div class="val" id="pcache">${escapeHtml(snap.probeCacheSize)} / ${escapeHtml(snap.vttCacheSize)}</div></div>
+    <div class="card"><div class="label">CPU Load (1m)</div><div class="val" id="cpu">${escapeHtml(snap.cpuLoad1m)}</div></div>
+    <div class="card"><div class="label">Free RAM</div><div class="val" id="mem">${escapeHtml(snap.memFreeMb)} MB</div></div>
+  </div>
+  <table>
+    <thead><tr><th>Session</th><th>Encoder</th><th>Mode</th><th>Speed</th><th>FPS</th><th>Encoded</th><th>Start Seg</th></tr></thead>
+    <tbody id="job-rows">${rows}</tbody>
+  </table>
+</div>
+<script>
+(() => {
+  let on = true;
+  const btn = document.getElementById('toggle-refresh');
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  btn.addEventListener('click', () => { on = !on; btn.textContent = 'Auto-refresh: ' + (on ? 'ON' : 'OFF'); });
+  setInterval(async () => {
+    if (!on) return;
+    try {
+      const r = await fetch('/api/status', { cache: 'no-store' });
+      if (!r.ok) return;
+      const d = await r.json();
+      document.getElementById('enc').textContent = d.encoderMode;
+      document.getElementById('jobs').textContent = d.activeJobs + ' / ' + d.maxJobs;
+      document.getElementById('cache').textContent = d.cacheMb + ' / ' + d.cacheCapMb + ' MB';
+      document.getElementById('cache-bar').style.width = (d.cacheCapMb > 0 ? Math.min(100, Math.round((d.cacheMb / d.cacheCapMb) * 100)) : 0) + '%';
+      document.getElementById('pcache').textContent = d.probeCacheSize + ' / ' + d.vttCacheSize;
+      document.getElementById('cpu').textContent = d.cpuLoad1m;
+      document.getElementById('mem').textContent = d.memFreeMb + ' MB';
+      const body = document.getElementById('job-rows');
+      if (!d.jobs || !d.jobs.length) {
+        body.innerHTML = '<tr><td colspan="7" class="muted">No active transcode jobs.</td></tr>';
+      } else {
+        body.innerHTML = d.jobs.map((j) => '<tr><td><code>' + esc(j.key) + '</code></td><td>' + esc(j.encoder) + '</td><td>' + (j.transcodeVideo ? 'Video' : 'Copy') + ' / ' + (j.transcodeAudio ? 'AAC' : 'Copy') + '</td><td>' + esc(j.speed || '—') + '</td><td>' + esc(j.fps ?? '—') + '</td><td>' + esc(j.outSeconds) + 's</td><td>#' + esc(j.startSegment) + '</td></tr>').join('');
+      }
+    } catch (_) {}
+  }, 2000);
+})();
+</script></body></html>`;
+}
 
 function getCachedProbe(cacheKey) {
   const hit = probeCache.get(cacheKey);
@@ -146,10 +274,7 @@ function probeUpstreamStream(streamUrl, authHeaders = {}, allowHevc = false, cac
     if (cached) return Promise.resolve(cached);
   }
   return new Promise((resolve) => {
-    const headerLines = Object.entries(authHeaders)
-      .filter(([k, v]) => /^(authorization|x-emby-token|x-mediabrowser-token)$/i.test(k) && typeof v === 'string')
-      .map(([k, v]) => `${k}: ${v}`)
-      .join('\r\n');
+    const headerLines = formatAuthHeadersForFfmpeg(authHeaders);
     const args = [
       '-v', 'quiet',
       '-print_format', 'json',
@@ -204,8 +329,9 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
     outputDir: session.dir,
   });
   const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const parser = createProgressParser(session.progress);
   proc.stdout?.on('data', (chunk) => {
-    session.progress = parseProgressChunk(chunk, session.progress);
+    session.progress = parser.push(chunk);
   });
   proc.stderr?.on('data', (chunk) => {
     const msg = String(chunk).trim();
@@ -213,6 +339,7 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
   });
   proc.on('exit', (code) => {
     if (session.proc !== proc) return;
+    session.progress = parser.flush();
     session.exited = true;
     const segFile = path.join(session.dir, `seg_${String(startSegment).padStart(5, '0')}.ts`);
     if (code && code !== 0 && encoderMode !== 'libx264' && !fs.existsSync(segFile) && !session.fellBackToCpu) {
@@ -309,9 +436,18 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId) {
   const bodyBuf = Buffer.concat(bodyChunks);
 
   let deviceProfile = null;
+  let bodyJson = null;
   try {
-    if (bodyBuf.length) deviceProfile = JSON.parse(bodyBuf.toString('utf8'))?.DeviceProfile || null;
+    if (bodyBuf.length) {
+      bodyJson = JSON.parse(bodyBuf.toString('utf8'));
+      deviceProfile = bodyJson?.DeviceProfile || null;
+    }
   } catch (_) {}
+
+  const rawReqAudio = parsedUrl.searchParams.get('AudioStreamIndex') ?? bodyJson?.AudioStreamIndex;
+  const rawReqSub = parsedUrl.searchParams.get('SubtitleStreamIndex') ?? bodyJson?.SubtitleStreamIndex;
+  const requestedAudioIndex = rawReqAudio !== null && rawReqAudio !== undefined && /^\d+$/.test(String(rawReqAudio)) ? Number(rawReqAudio) : null;
+  const requestedSubtitleIndex = rawReqSub !== null && rawReqSub !== undefined && /^\d+$/.test(String(rawReqSub)) ? Number(rawReqSub) : null;
 
   const options = {
     hostname: UPSTREAM_URL.hostname,
@@ -321,6 +457,7 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId) {
     headers: {
       ...req.headers,
       host: req.headers.host || `${UPSTREAM_URL.hostname}:${UPSTREAM_URL.port || 80}`,
+      'accept-encoding': 'identity',
       'content-length': Buffer.byteLength(bodyBuf),
     },
   };
@@ -373,6 +510,8 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId) {
         transcodeAudio: analysis.transcodeAudio,
         durationSeconds: analysis.durationSeconds,
         audioIndex: analysis.audioIndex,
+        requestedAudioIndex,
+        requestedSubtitleIndex,
         hdr: analysis.hdr,
         subtitles: analysis.subtitles,
         apiKey,
@@ -397,14 +536,25 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId) {
   upstreamReq.end();
 }
 
-function handleSubtitleVtt(res, inputUrl, subIndex) {
-  const args = ['-hide_banner', '-loglevel', 'error', '-i', inputUrl, '-map', `0:${subIndex}`, '-f', 'webvtt', 'pipe:1'];
+function handleSubtitleVtt(res, inputUrl, subIndex, authHeaders = {}, cacheKey = '') {
+  if (cacheKey) {
+    const cached = getCachedVtt(cacheKey);
+    if (cached) {
+      res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'private, max-age=900', 'X-Transcoder-Cache': 'HIT' });
+      return res.end(cached);
+    }
+  }
+  const headerLines = formatAuthHeadersForFfmpeg(authHeaders);
+  const args = ['-hide_banner', '-loglevel', 'error'];
+  if (headerLines) args.push('-headers', `${headerLines}\r\n`);
+  args.push('-i', inputUrl, '-map', `0:${subIndex}`, '-f', 'webvtt', 'pipe:1');
   execFile('ffmpeg', args, { timeout: 20000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
     if (err || !stdout) {
       res.writeHead(404);
       return res.end('Subtitle extraction failed');
     }
-    res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'no-store' });
+    if (cacheKey) setCachedVtt(cacheKey, stdout);
+    res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'private, max-age=900', 'X-Transcoder-Cache': 'MISS' });
     res.end(stdout);
   });
 }
@@ -421,7 +571,8 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail) {
 
   const subMatch = tail.match(/^sub_(\d+)\.vtt$/);
   if (subMatch) {
-    return handleSubtitleVtt(res, inputUrl, Number(subMatch[1]));
+    const subIdx = Number(subMatch[1]);
+    return handleSubtitleVtt(res, inputUrl, subIdx, req.headers, `${itemId}:${msId}:${subIdx}`);
   }
 
   const transcodeVideo = parsedUrl.searchParams.get('v') === '1';
@@ -437,14 +588,20 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail) {
   const effectiveHeight = qMaxHeight > 0 ? qMaxHeight : MAX_HEIGHT;
   const effectiveBr = qMaxBr || MAX_BITRATE;
   const qs = `MediaSourceId=${encodeURIComponent(msId)}&v=${transcodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durationSeconds > 0 ? `&dur=${encodeURIComponent(durationSeconds)}` : ''}${audioIndex !== null ? `&aidx=${audioIndex}` : ''}${burnSubIndex !== null ? `&sidx=${burnSubIndex}` : ''}${hdr ? '&hdr=1' : ''}${qMaxHeight > 0 ? `&maxh=${qMaxHeight}` : ''}${qMaxBr ? `&maxbr=${encodeURIComponent(qMaxBr)}` : ''}${keyQs}`;
-  const sessionKey = `${itemId}_${msId}_v${transcodeVideo ? 1 : 0}_a${transcodeAudio ? 1 : 0}_i${audioIndex ?? 'd'}_s${burnSubIndex ?? 'n'}_h${effectiveHeight}`;
-  if (!sanitizeId(sessionKey)) {
-    res.writeHead(400);
-    return res.end('Invalid session');
-  }
+  const sessionKey = makeSessionKey({
+    itemId,
+    msId,
+    transcodeVideo,
+    transcodeAudio,
+    audioIndex,
+    burnSubIndex,
+    hdr,
+    maxHeight: effectiveHeight,
+    maxBitrate: effectiveBr,
+  });
 
   if (tail === 'master.m3u8') {
-    const master = buildMasterPlaylist({ querySuffix: qs, transcodeVideo, maxHeight: MAX_HEIGHT });
+    const master = buildMasterPlaylist({ querySuffix: qs, transcodeVideo, maxHeight: effectiveHeight });
     res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
     return res.end(master);
   }
@@ -557,10 +714,12 @@ function healthSnapshot() {
   return {
     status: 'ok',
     service: 'aio-transcoder',
+    version: SERVICE_VERSION,
     encoderMode: ENCODER_MODE,
     activeJobs: sessions.size,
     maxJobs: MAX_JOBS,
     probeCacheSize: probeCache.size,
+    vttCacheSize: vttCache.size,
     cacheMb: Math.round(totalBytes / (1024 * 1024)),
     cacheCapMb: Math.round(CACHE_CAP_BYTES / (1024 * 1024)),
     preferredLangs: PREFERRED_LANGS,
@@ -582,14 +741,14 @@ function healthSnapshot() {
 function createAppServer() {
   const server = http.createServer((req, res) => {
     const parsedUrl = new URL(req.url, 'http://localhost');
-    if (parsedUrl.pathname === '/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (parsedUrl.pathname === '/health' || parsedUrl.pathname === '/api/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end(JSON.stringify(healthSnapshot()));
     }
     if (parsedUrl.pathname === '/transcoder/ui') {
       const snap = healthSnapshot();
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(`<!doctype html><html><head><title>aio-transcoder</title></head><body style="font-family:monospace;background:#0b1118;color:#e2e8f0;padding:24px"><h2>aio-transcoder</h2><pre>${JSON.stringify(snap, null, 2)}</pre></body></html>`);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(renderDashboardHtml(snap));
     }
 
     const pbMatch = parsedUrl.pathname.match(/^\/(?:jellyfin\/)?Items\/([^/]+)\/PlaybackInfo$/i);
@@ -629,11 +788,37 @@ function createAppServer() {
   return server;
 }
 
+function shutdownAllSessions() {
+  for (const key of Array.from(sessions.keys())) {
+    cleanupSession(key);
+  }
+}
+
 if (require.main === module) {
+  cleanupOrphanCacheDirs();
   const server = createAppServer();
+  const onSignal = (sig) => {
+    console.log(`[aio-transcoder] Received ${sig}, shutting down active jobs...`);
+    shutdownAllSessions();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.on('SIGTERM', () => onSignal('SIGTERM'));
+  process.on('SIGINT', () => onSignal('SIGINT'));
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[aio-transcoder] Listening on :${PORT} -> ${UPSTREAM_URL.origin} (encoder=${ENCODER_MODE}, maxJobs=${MAX_JOBS})`);
+    console.log(`[aio-transcoder] v${SERVICE_VERSION} listening on :${PORT} -> ${UPSTREAM_URL.origin} (encoder=${ENCODER_MODE}, maxJobs=${MAX_JOBS})`);
   });
 }
 
-module.exports = { createAppServer, getCachedProbe, healthSnapshot, setCachedProbe, signStreamToken };
+module.exports = {
+  cleanupOrphanCacheDirs,
+  createAppServer,
+  escapeHtml,
+  getCachedProbe,
+  getCachedVtt,
+  healthSnapshot,
+  setCachedProbe,
+  setCachedVtt,
+  shutdownAllSessions,
+  signStreamToken,
+};

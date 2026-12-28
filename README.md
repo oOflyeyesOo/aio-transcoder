@@ -4,7 +4,7 @@
 
 **Lightweight FFmpeg HLS transcoding & muxing proxy sidecar for AIOStreams.**
 
-![Version](https://img.shields.io/badge/version-v1.1.0-10B981?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.2.0-10B981?style=flat-square)
 ![Container](https://img.shields.io/badge/ghcr.io-aio--transcoder-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![Hardware](https://img.shields.io/badge/HW%20Accel-NVENC%20%7C%20QSV%20%7C%20VAAPI%20%7C%20CPU-7C3AED?style=flat-square)
 
@@ -31,9 +31,9 @@
 | **GPU + CPU fallback** | Auto-probes **NVIDIA NVENC**, **Intel QSV**, and **VAAPI**, with automatic fallback to **`libx264`** if hardware encode fails. |
 | **HDR → SDR tone-mapping** | Detects `smpte2084` / `arib-std-b67` / Dolby Vision streams and applies `hable` tone-mapping for accurate browser colors. |
 | **ABR 720p ladder** | Generates a multi-variant HLS master playlist (Original + 720p rung) for adaptive playback. |
-| **Subtitles (Text & Bitmap)** | Extracts text subtitles to **WebVTT (`.vtt`)** and burns in **PGS / VOBSUB** bitmap subtitles on demand. |
+| **Subtitles (Text & Bitmap)** | Extracts text subtitles to **WebVTT (`.vtt`)** (cached, auth-forwarded) and burns in **PGS / VOBSUB** bitmap subtitles on demand. |
 | **Fast seek & `ffprobe` cache** | Caches `ffprobe` metadata for **15 minutes** and coalesces timeline scrubs (`350ms`) for responsive follow-seek VOD HLS. |
-| **Live telemetry UI** | Real-time FFmpeg `-progress` speed, active jobs, GPU status, and cache usage at `/transcoder/ui` and `/health`. |
+| **Live telemetry UI** | Auto-refreshing dashboard showing FFmpeg `-progress` speed, active jobs, GPU status, probe/VTT caches, and cache meter at `/transcoder/ui`, `/api/status`, and `/health`. |
 | **Signed stream tokens** | HMAC-signed stream URLs (`TRANSCODER_SECRET` / `SECRET_KEY`) prevent unauthorized transcode triggers. |
 
 ---
@@ -59,8 +59,8 @@ services:
 
 | Endpoint | Purpose |
 | :--- | :--- |
-| `/health` | JSON health status, detected GPU encoders, `probeCacheSize`, and `activeJobs` |
-| `/transcoder/ui` | Live browser telemetry dashboard for active FFmpeg jobs and cache stats |
+| `/health`, `/api/status` | JSON health status, version, detected GPU encoders, `probeCacheSize`, `vttCacheSize`, and `activeJobs` |
+| `/transcoder/ui` | Auto-refreshing browser telemetry dashboard for active FFmpeg jobs and cache stats |
 
 ---
 

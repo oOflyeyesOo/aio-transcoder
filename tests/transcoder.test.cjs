@@ -10,19 +10,29 @@ const {
   buildFfmpegArgs,
   buildMasterPlaylist,
   buildVodPlaylist,
+  createProgressParser,
   extractSubtitleStreams,
   isBrowserUserAgent,
   isHdrStream,
+  makeSessionKey,
   needsAudioTranscode,
   needsVideoTranscode,
   parseProgressChunk,
   rewritePlaybackInfoForBrowser,
   sanitizeId,
+  scaleBitrate,
   selectBestAudioStream,
   signStreamToken,
   verifyStreamToken,
 } = require('../src/codec_policy.js');
-const { createAppServer, getCachedProbe, setCachedProbe } = require('../src/server.js');
+const {
+  createAppServer,
+  escapeHtml,
+  getCachedProbe,
+  getCachedVtt,
+  setCachedProbe,
+  setCachedVtt,
+} = require('../src/server.js');
 
 test('isBrowserUserAgent and browserSupportsHevc handle Chrome, Safari, and native apps', () => {
   assert.equal(isBrowserUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36'), true);
@@ -78,16 +88,31 @@ test('buildFfmpegArgs supports HDR tone-map, PGS burn-in overlay, -progress, and
   assert.ok(cpuHdr.includes('-filter_complex'));
   assert.ok(cpuHdr.some((a) => a.includes('[0:v:0][0:4]overlay') && a.includes('tonemap=tonemap=hable')));
   assert.ok(cpuHdr.includes('-maxrate') && cpuHdr[cpuHdr.indexOf('-maxrate') + 1] === '8M');
+  assert.ok(cpuHdr.includes('-bufsize') && cpuHdr[cpuHdr.indexOf('-bufsize') + 1] === '16M');
 
   const nvenc = buildFfmpegArgs({
     inputUrl: 'http://aiostreams:3000/jellyfin/Videos/x/stream',
     transcodeVideo: true,
     transcodeAudio: false,
     encoderMode: 'nvenc',
+    hdr: true,
     outputDir: '/tmp/tc/s2',
   });
   assert.ok(nvenc.includes('h264_nvenc'));
+  assert.ok(nvenc.some((a) => a.includes('tonemap=tonemap=hable')));
   assert.ok(nvenc.includes('-c:a') && nvenc[nvenc.indexOf('-c:a') + 1] === 'copy');
+
+  const vaapiHdr = buildFfmpegArgs({
+    inputUrl: 'http://aiostreams:3000/jellyfin/Videos/x/stream',
+    transcodeVideo: true,
+    transcodeAudio: true,
+    encoderMode: 'vaapi',
+    hdr: true,
+    maxHeight: 1080,
+    outputDir: '/tmp/tc/s3',
+  });
+  assert.ok(vaapiHdr.includes('h264_vaapi'));
+  assert.ok(vaapiHdr.some((a) => a.includes('tonemap=tonemap=hable') && a.includes('hwupload')));
 });
 
 test('buildMasterPlaylist, buildVodPlaylist, parseProgressChunk, and rewritePlaybackInfoForBrowser work together', () => {
@@ -147,15 +172,64 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
+    assert.equal(body.version, '1.2.0');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
+    assert.equal(typeof body.vttCacheSize, 'number');
+
+    const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
+    assert.equal(statusRes.status, 200);
+    assert.equal((await statusRes.json()).version, '1.2.0');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);
+    const uiHtml = await ui.text();
+    assert.ok(uiHtml.includes('Active Jobs') && uiHtml.includes('/api/status'));
 
     const signed = await fetch(`http://127.0.0.1:${port}/transcode/stream.m3u8`);
     assert.equal(signed.status, 403);
   } finally {
     await new Promise((resolve) => app.close(resolve));
   }
+});
+
+test('makeSessionKey, scaleBitrate, createProgressParser, burn-in rewrite, vttCache, and escapeHtml', () => {
+  const longA = 'a'.repeat(70);
+  const longB = 'b'.repeat(70);
+  const k1 = makeSessionKey({ itemId: longA, msId: longB, transcodeVideo: true, maxBitrate: '8M' });
+  const k2 = makeSessionKey({ itemId: longA, msId: longB, transcodeVideo: true, maxBitrate: '3500k' });
+  assert.ok(sanitizeId(k1) && k1.length <= 96);
+  assert.notEqual(k1, k2);
+
+  assert.equal(scaleBitrate('8M', 2), '16M');
+  assert.equal(scaleBitrate('3500k', 2), '7000k');
+
+  const parser = createProgressParser();
+  parser.push('fps=47.');
+  parser.push('5\nout_time_ms=8000000\nspeed=1.9');
+  const finalState = parser.push('2x\n');
+  assert.deepEqual(finalState, { fps: 47.5, outSeconds: 8, speed: '1.92x' });
+
+  const burnRewritten = rewritePlaybackInfoForBrowser(
+    { MediaSources: [{ Id: 'ms1', SupportsDirectPlay: true, SupportsTranscoding: false, MediaStreams: [] }] },
+    {
+      itemId: 'item1',
+      transcodeVideo: false,
+      transcodeAudio: false,
+      requestedAudioIndex: 2,
+      requestedSubtitleIndex: 4,
+      subtitles: [
+        { index: 3, codec: 'subrip', isBitmap: false, language: 'eng', title: 'English', isDefault: true, isForced: false },
+        { index: 4, codec: 'hdmv_pgs_subtitle', isBitmap: true, language: 'eng', title: 'PGS', isDefault: false, isForced: false },
+      ],
+    }
+  );
+  assert.equal(burnRewritten.MediaSources[0].SupportsTranscoding, true);
+  assert.ok(burnRewritten.MediaSources[0].TranscodingUrl.includes('&v=1'));
+  assert.ok(burnRewritten.MediaSources[0].TranscodingUrl.includes('&aidx=2'));
+  assert.ok(burnRewritten.MediaSources[0].TranscodingUrl.includes('&sidx=4'));
+
+  setCachedVtt('item1:ms1:3', 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n');
+  assert.ok(getCachedVtt('item1:ms1:3').includes('WEBVTT'));
+  assert.equal(escapeHtml('<script>alert("x")</script>'), '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
 });

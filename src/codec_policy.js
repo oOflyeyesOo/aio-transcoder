@@ -251,6 +251,11 @@ function analyzePlaybackInfoMediaStreams(mediaSource, policyOpts = {}) {
 }
 
 function parseJellyfinRoutePrefix(pathname) {
+  const stopMatch = String(pathname || '').match(/^(\/(?:jellyfin(?:\/[^/]+\/[^/]+)?))\/Videos\/ActiveEncodings$/i)
+    || String(pathname || '').match(/^()\/Videos\/ActiveEncodings$/i);
+  if (stopMatch) {
+    return { kind: 'activeEncodings', prefix: stopMatch[1] || '/jellyfin', itemId: '' };
+  }
   const pbMatch = String(pathname || '').match(/^(\/(?:jellyfin(?:\/[^/]+\/[^/]+)?))\/Items\/([^/]+)\/PlaybackInfo$/i)
     || String(pathname || '').match(/^()\/Items\/([^/]+)\/PlaybackInfo$/i);
   if (pbMatch) {
@@ -262,6 +267,38 @@ function parseJellyfinRoutePrefix(pathname) {
     return { kind: 'transcode', prefix: tcMatch[1] || '/jellyfin', itemId: tcMatch[2], tail: tcMatch[3] };
   }
   return null;
+}
+
+function chooseEvictionKey(sessionsIterable, incoming = {}) {
+  let exitedKey = null;
+  let exitedTime = Infinity;
+  let variantKey = null;
+  let variantTime = Infinity;
+  let oldestKey = null;
+  let oldestTime = Infinity;
+  const targetItem = String(incoming.itemId || '');
+  const targetMs = String(incoming.msId || '');
+
+  for (const [k, s] of sessionsIterable) {
+    const t = Number(s?.lastAccess ?? 0);
+    if (s?.exited || s?.fatalExit) {
+      if (t < exitedTime) {
+        exitedTime = t;
+        exitedKey = k;
+      }
+    }
+    if (targetItem && targetMs && String(s?.itemId || '') === targetItem && String(s?.msId || '') === targetMs) {
+      if (t < variantTime) {
+        variantTime = t;
+        variantKey = k;
+      }
+    }
+    if (t < oldestTime) {
+      oldestTime = t;
+      oldestKey = k;
+    }
+  }
+  return exitedKey || variantKey || oldestKey;
 }
 
 function analyzeStreams(probeJson, { preferredLangs = ['eng', 'en'], allowHevc = false, allow10Bit = false, allowedVideo = null, allowedAudio = null, maxHeight = 0, audioTarget = 'aac', audioChannels = 2 } = {}) {
@@ -406,6 +443,8 @@ function buildFfmpegArgs({
   audioCodec = 'aac',
   audioChannels = 2,
   encoderMode = 'libx264',
+  driDevice = '/dev/dri/renderD128',
+  normalizeAudio = false,
   hdr = false,
   maxBitrate = '',
   maxHeight = 0,
@@ -413,9 +452,21 @@ function buildFfmpegArgs({
   segDuration = SEGMENT_DURATION,
   enableProgress = true,
 }) {
+  const hasBurnSub = Number.isInteger(burnSubIndex);
+  const mustEncodeVideo = transcodeVideo || hasBurnSub;
   const args = ['-hide_banner', '-loglevel', 'warning'];
   if (enableProgress) {
     args.push('-progress', 'pipe:1');
+  }
+  // Use hardware decoding on non-HDR, non-burn-in GPU transcodes to cut CPU load.
+  if (mustEncodeVideo && !hdr && !hasBurnSub) {
+    if (encoderMode === 'vaapi') {
+      args.push('-hwaccel', 'vaapi', '-hwaccel_device', driDevice);
+    } else if (encoderMode === 'qsv') {
+      args.push('-hwaccel', 'qsv');
+    } else if (encoderMode === 'nvenc') {
+      args.push('-hwaccel', 'cuda');
+    }
   }
   if (Number.isFinite(startSeconds) && startSeconds > 0) {
     args.push('-ss', String(Math.floor(startSeconds)));
@@ -432,8 +483,6 @@ function buildFfmpegArgs({
   }
   args.push('-i', inputUrl);
 
-  const hasBurnSub = Number.isInteger(burnSubIndex);
-  const mustEncodeVideo = transcodeVideo || hasBurnSub;
   if (hasBurnSub) {
     const scalePart = maxHeight > 0 ? `,scale=-2:'min(${Math.floor(maxHeight)},ih)'` : '';
     const hdrPart = hdr ? ',zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv' : '';
@@ -454,10 +503,10 @@ function buildFfmpegArgs({
     const hdrFilter = hdr ? 'zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv' : null;
     if (!hasBurnSub && encoderMode === 'vaapi') {
       const vf = [hdrFilter, 'format=nv12', scaleFilter, 'hwupload'].filter(Boolean).join(',');
-      args.push('-vaapi_device', '/dev/dri/renderD128', '-vf', vf, '-c:v', 'h264_vaapi', '-qp', '22');
+      args.push('-vaapi_device', driDevice, '-vf', vf, '-c:v', 'h264_vaapi', '-qp', '22');
     } else if (!hasBurnSub && encoderMode === 'qsv') {
       const vf = [hdrFilter, 'format=nv12', scaleFilter, 'hwupload=extra_hw_frames=16'].filter(Boolean).join(',');
-      args.push('-init_hw_device', 'qsv=hw', '-filter_hw_device', 'hw', '-vf', vf, '-c:v', 'h264_qsv', '-global_quality', '22');
+      args.push('-init_hw_device', `qsv=hw:${driDevice}`, '-filter_hw_device', 'hw', '-vf', vf, '-c:v', 'h264_qsv', '-global_quality', '22');
     } else if (!hasBurnSub && encoderMode === 'nvenc') {
       const vf = [hdrFilter, scaleFilter, 'format=yuv420p'].filter(Boolean).join(',');
       if (vf) args.push('-vf', vf);
@@ -485,13 +534,16 @@ function buildFfmpegArgs({
       const ch = Math.max(2, Math.min(6, Number(audioChannels) || 6));
       args.push('-c:a', 'ac3', '-ac', String(ch), '-b:a', ch >= 6 ? '384k' : '192k');
     } else {
+      if (normalizeAudio) {
+        args.push('-af', 'dynaudnorm=f=150:g=15');
+      }
       args.push('-c:a', 'aac', '-ac', '2', '-b:a', '192k');
     }
   } else {
     args.push('-c:a', 'copy');
   }
   if (Number.isFinite(startSeconds) && startSeconds > 0) {
-    args.push('-output_ts_offset', String(Math.floor(startSeconds)));
+    args.push('-avoid_negative_ts', 'make_zero', '-output_ts_offset', String(Math.floor(startSeconds)));
   }
   args.push(
     '-f', 'hls',
@@ -706,6 +758,7 @@ module.exports = {
   buildMasterPlaylist,
   buildTranscodeReason,
   buildVodPlaylist,
+  chooseEvictionKey,
   createProgressParser,
   evaluateDeviceProfile,
   extractClientName,

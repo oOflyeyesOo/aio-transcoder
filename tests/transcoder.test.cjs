@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { detectEncoderMode } = require('../src/gpu_probe.js');
+const { detectEncoderMode, resolveDriDevice } = require('../src/gpu_probe.js');
 const {
   analyzePlaybackInfoMediaStreams,
   analyzeStreams,
@@ -12,6 +12,7 @@ const {
   buildMasterPlaylist,
   buildTranscodeReason,
   buildVodPlaylist,
+  chooseEvictionKey,
   createProgressParser,
   evaluateDeviceProfile,
   extractClientName,
@@ -31,6 +32,14 @@ const {
   verifyStreamToken,
 } = require('../src/codec_policy.js');
 const {
+  createDecisionLog,
+} = require('../src/dashboard.js');
+const {
+  shouldRewriteJsonPath,
+} = require('../src/proxy.js');
+const {
+  cleanupOrphanCacheDirs,
+  clearAllCaches,
   createAppServer,
   escapeHtml,
   getCachedProbe,
@@ -181,14 +190,14 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
-    assert.equal(body.version, '1.7.0');
+    assert.equal(body.version, '1.8.0');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
     assert.equal(typeof body.vttCacheSize, 'number');
 
     const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
     assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).version, '1.7.0');
+    assert.equal((await statusRes.json()).version, '1.8.0');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);
@@ -447,4 +456,95 @@ test('v1.7.0 blocks private/local IPs in image redirect SSRF guard', () => {
   assert.equal(isPrivateOrLocalIp('::ffff:192.168.1.79'), true);
   assert.equal(isPrivateOrLocalIp('104.26.10.228'), false);
   assert.equal(typeof rewritePosterUrlsInJson, 'function');
+});
+
+test('v1.8.0 smart eviction prefers exited and same-source ABR variants over other viewers', () => {
+  const s = new Map([
+    ['other_user', { itemId: 'movieB', msId: 'msB', lastAccess: 100, exited: false, fatalExit: false }],
+    ['same_variant', { itemId: 'movieA', msId: 'msA', lastAccess: 500, exited: false, fatalExit: false }],
+  ]);
+  assert.equal(chooseEvictionKey(s.entries(), { itemId: 'movieA', msId: 'msA' }), 'same_variant');
+
+  s.set('dead_job', { itemId: 'movieC', msId: 'msC', lastAccess: 999, exited: true, fatalExit: true });
+  assert.equal(chooseEvictionKey(s.entries(), { itemId: 'movieA', msId: 'msA' }), 'dead_job');
+
+  // Unrelated incoming stream evicts oldest active
+  s.delete('dead_job');
+  assert.equal(chooseEvictionKey(s.entries(), { itemId: 'movieD', msId: 'msD' }), 'other_user');
+});
+
+test('v1.8.0 supports DRI device selection, hwaccel decode, seek alignment, and dynaudnorm', () => {
+  assert.equal(resolveDriDevice('/dev/dri/renderD129'), '/dev/dri/renderD129');
+  assert.equal(resolveDriDevice('/etc/passwd'), '/dev/dri/renderD128');
+
+  const vaapiNonHdr = buildFfmpegArgs({
+    inputUrl: 'http://aiostreams:3000/stream',
+    startSeconds: 60,
+    transcodeVideo: true,
+    transcodeAudio: true,
+    encoderMode: 'vaapi',
+    driDevice: '/dev/dri/renderD129',
+    normalizeAudio: true,
+    hdr: false,
+    outputDir: '/tmp/tc/va1',
+  });
+  assert.ok(vaapiNonHdr.includes('-hwaccel') && vaapiNonHdr[vaapiNonHdr.indexOf('-hwaccel') + 1] === 'vaapi');
+  assert.ok(vaapiNonHdr.includes('-hwaccel_device') && vaapiNonHdr[vaapiNonHdr.indexOf('-hwaccel_device') + 1] === '/dev/dri/renderD129');
+  assert.ok(vaapiNonHdr.includes('-vaapi_device') && vaapiNonHdr[vaapiNonHdr.indexOf('-vaapi_device') + 1] === '/dev/dri/renderD129');
+  assert.ok(vaapiNonHdr.includes('-avoid_negative_ts') && vaapiNonHdr[vaapiNonHdr.indexOf('-avoid_negative_ts') + 1] === 'make_zero');
+  assert.ok(vaapiNonHdr.includes('-af') && vaapiNonHdr[vaapiNonHdr.indexOf('-af') + 1].includes('dynaudnorm'));
+
+  // HDR tone-map skips -hwaccel so zscale software filter works cleanly
+  const vaapiHdr = buildFfmpegArgs({
+    inputUrl: 'http://aiostreams:3000/stream',
+    transcodeVideo: true,
+    transcodeAudio: true,
+    encoderMode: 'vaapi',
+    hdr: true,
+    outputDir: '/tmp/tc/va2',
+  });
+  assert.equal(vaapiHdr.includes('-hwaccel'), false);
+});
+
+test('v1.8.0 rewrites escaped JSON poster URLs, tracks decision ring buffer, and guards admin endpoints', async () => {
+  const req = { headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'stream.example.com' } };
+  const metaUrl = new URL('http://aiometadata:4005');
+  const escaped = '{"poster":"http:\\/\\/192.168.1.79:4005\\/poster\\/abc.png"}';
+  assert.equal(
+    rewritePosterUrlsInJson(escaped, req, metaUrl),
+    '{"poster":"https:\\/\\/stream.example.com\\/poster\\/abc.png"}'
+  );
+  assert.equal(shouldRewriteJsonPath('/jellyfin/Items/123'), true);
+  assert.equal(shouldRewriteJsonPath('/stremio/u/local/catalog/movie/top.json'), true);
+  assert.equal(shouldRewriteJsonPath('/stremio/u/local/configure'), false);
+  assert.equal(shouldRewriteJsonPath('/jellyfin/Videos/1/stream?Static=true'), false);
+
+  const log = createDecisionLog(2);
+  log.push({ itemId: '1', action: 'passthrough' });
+  log.push({ itemId: '2', action: 'rewrite' });
+  log.push({ itemId: '3', action: 'rewrite' });
+  assert.deepEqual(log.list().map((x) => x.itemId), ['3', '2']);
+
+  const app = createAppServer();
+  await new Promise((r) => app.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${app.address().port}`;
+  try {
+    // Missing CSRF header -> 403
+    assert.equal((await fetch(`${base}/api/cache/clear`, { method: 'POST' })).status, 403);
+    assert.equal((await fetch(`${base}/api/jobs/nonexistent/kill`, { method: 'POST' })).status, 403);
+    // With header -> 200 / 404
+    const cleared = await fetch(`${base}/api/cache/clear`, { method: 'POST', headers: { 'X-Transcoder-Action': '1' } });
+    assert.equal(cleared.status, 200);
+    assert.equal((await cleared.json()).ok, true);
+    assert.equal((await fetch(`${base}/api/jobs/nonexistent/kill`, { method: 'POST', headers: { 'X-Transcoder-Action': '1' } })).status, 404);
+    // DELETE ActiveEncodings returns 204
+    assert.equal((await fetch(`${base}/jellyfin/Videos/ActiveEncodings?MediaSourceId=ms1`, { method: 'DELETE' })).status, 204);
+    // Dashboard contains new controls and decision log table
+    const ui = await (await fetch(`${base}/transcoder/ui`)).text();
+    assert.ok(ui.includes('Clear Cache') && ui.includes('Recent PlaybackInfo Decisions'));
+  } finally {
+    clearAllCaches();
+    cleanupOrphanCacheDirs();
+    await new Promise((r) => app.close(r));
+  }
 });

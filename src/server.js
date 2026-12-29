@@ -2,7 +2,6 @@
 
 const http = require('node:http');
 const https = require('node:https');
-const dns = require('node:dns').promises;
 const net = require('node:net');
 const os = require('node:os');
 const fs = require('node:fs');
@@ -10,7 +9,7 @@ const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
 const { URL } = require('node:url');
 
-const { detectEncoderMode } = require('./gpu_probe');
+const { detectEncoderMode, resolveDriDevice } = require('./gpu_probe');
 const {
   SEGMENT_DURATION,
   analyzePlaybackInfoMediaStreams,
@@ -19,6 +18,7 @@ const {
   buildMasterPlaylist,
   buildTranscodeReason,
   buildVodPlaylist,
+  chooseEvictionKey,
   createProgressParser,
   evaluateDeviceProfile,
   extractClientName,
@@ -30,8 +30,20 @@ const {
   signStreamToken,
   verifyStreamToken,
 } = require('./codec_policy');
+const {
+  createProxyHandlers,
+  formatAuthHeadersForFfmpeg,
+  isPrivateOrLocalIp,
+  redactSensitiveText,
+  rewritePosterUrlsInJson,
+} = require('./proxy');
+const {
+  createDecisionLog,
+  escapeHtml,
+  renderDashboardHtml,
+} = require('./dashboard');
 
-const SERVICE_VERSION = '1.7.0';
+const SERVICE_VERSION = '1.8.0';
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');
 const UPSTREAM_IS_HTTPS = UPSTREAM_URL.protocol === 'https:';
@@ -49,9 +61,6 @@ const AIOMETADATA_AGENT = AIOMETADATA_URL
   ? new AIOMETADATA_TRANSPORT.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 30000 })
   : null;
 const IMAGE_PROXY_ENABLED = String(process.env.TRANSCODER_PROXY_IMAGES || 'true').toLowerCase() !== 'false';
-const IMAGE_PROXY_MAX_BYTES = 10 * 1024 * 1024;
-const IMAGE_PROXY_TIMEOUT_MS = 10000;
-const JSON_REWRITE_MAX_BYTES = 4 * 1024 * 1024;
 const CACHE_ROOT = process.env.TRANSCODER_CACHE_DIR || path.join(os.tmpdir(), 'transcode-cache');
 const MAX_JOBS = Math.max(1, Number(process.env.TRANSCODER_MAX_JOBS || 2));
 const IDLE_MS = Math.max(15000, Number(process.env.TRANSCODER_IDLE_SECONDS || 60) * 1000);
@@ -60,25 +69,48 @@ const CACHE_CAP_BYTES = Math.max(256, Number(process.env.TRANSCODER_CACHE_MB || 
 const PREFERRED_LANGS = normalizeLangList(process.env.TRANSCODER_PREFERRED_LANG || 'eng,en');
 const MAX_BITRATE = process.env.TRANSCODER_MAX_BITRATE || '';
 const MAX_HEIGHT = Number(process.env.TRANSCODER_MAX_HEIGHT || 0) || 0;
+const AUDIO_NORMALIZE = String(process.env.TRANSCODER_AUDIO_NORMALIZE || 'false').toLowerCase() === 'true';
 const STREMIO_WEB_ENABLED = String(process.env.TRANSCODER_STREMIO_WEB || 'false').toLowerCase() === 'true';
 const SIGNING_SECRET = process.env.TRANSCODER_SECRET || process.env.SECRET_KEY || '';
+const DRI_DEVICE = resolveDriDevice(process.env.TRANSCODER_DRI_DEVICE || '/dev/dri/renderD128');
 const PROBE_CACHE_TTL_MS = 15 * 60 * 1000;
 const VTT_CACHE_TTL_MS = 15 * 60 * 1000;
 const VTT_CACHE_MAX_ENTRIES = 64;
 const VTT_CACHE_MAX_BYTES = 2 * 1024 * 1024;
-const ENCODER_MODE = detectEncoderMode(process.env.TRANSCODER_HWACCEL || 'auto');
+const CACHE_STATS_TTL_MS = 2500;
+const ENCODER_MODE = detectEncoderMode(process.env.TRANSCODER_HWACCEL || 'auto', DRI_DEVICE);
 
 fs.mkdirSync(CACHE_ROOT, { recursive: true });
 
-// sessionKey -> session state
 const sessions = new Map();
-// probeCacheKey -> { analysis, expiresAt }
 const probeCache = new Map();
-// vttCacheKey -> { body, expiresAt }
 const vttCache = new Map();
-// In-flight request deduplication maps
 const inflightProbes = new Map();
 const inflightVtt = new Map();
+const decisionLog = createDecisionLog(50);
+const stats = {
+  mediaStreamsHits: 0,
+  cacheHits: 0,
+  ffprobeHits: 0,
+  passthroughs: 0,
+  rewrites: 0,
+  hwFallbacks: 0,
+  killedJobs: 0,
+  startedAt: Date.now(),
+};
+let cachedStatsSnapshot = { value: null, expiresAt: 0 };
+
+const { proxyRequest, proxyToAiometadata } = createProxyHandlers({
+  upstreamUrl: UPSTREAM_URL,
+  upstreamAgent: UPSTREAM_AGENT,
+  aiometadataUrl: AIOMETADATA_URL,
+  aiometadataAgent: AIOMETADATA_AGENT,
+  imageProxyEnabled: IMAGE_PROXY_ENABLED,
+});
+
+function invalidateCacheStats() {
+  cachedStatsSnapshot = { value: null, expiresAt: 0 };
+}
 
 function cleanupOrphanCacheDirs() {
   try {
@@ -87,6 +119,7 @@ function cleanupOrphanCacheDirs() {
       if (sessions.has(entry.name)) continue;
       fs.rmSync(path.join(CACHE_ROOT, entry.name), { recursive: true, force: true });
     }
+    invalidateCacheStats();
   } catch (_) {}
 }
 
@@ -107,108 +140,6 @@ function setCachedVtt(cacheKey, body) {
     if (firstKey) vttCache.delete(firstKey);
   }
   vttCache.set(cacheKey, { body, expiresAt: Date.now() + VTT_CACHE_TTL_MS });
-}
-
-function redactSensitiveText(text) {
-  return String(text || '')
-    .replace(/-headers\s+[\s\S]*?(?=\s+https?:\/\/|$)/gi, '-headers [REDACTED]')
-    .replace(/(\bToken=)"[^"]*"/gi, '$1"[REDACTED]"')
-    .replace(/(\bToken=)[^,\s]+/gi, '$1[REDACTED]')
-    .replace(/([?&](?:api_key|apikey|token)=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/(authorization|x-emby-authorization|x-emby-token|x-mediabrowser-token|cookie):\s*[^\r\n]+/gi, '$1: [REDACTED]')
-    .replace(/(Bearer\s+)\S+/gi, '$1[REDACTED]');
-}
-
-function formatAuthHeadersForFfmpeg(authHeaders = {}) {
-  return Object.entries(authHeaders)
-    .filter(([k, v]) => /^(authorization|x-emby-authorization|x-emby-token|x-mediabrowser-token|cookie)$/i.test(k) && typeof v === 'string')
-    .map(([k, v]) => `${k}: ${v}`)
-    .join('\r\n');
-}
-
-function escapeHtml(raw) {
-  return String(raw ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function renderDashboardHtml(snap) {
-  const pct = snap.cacheCapMb > 0 ? Math.min(100, Math.round((snap.cacheMb / snap.cacheCapMb) * 100)) : 0;
-  const rows = (snap.jobs || []).length
-    ? snap.jobs.map((j) => `<tr><td><code>${escapeHtml(j.key)}</code></td><td>${escapeHtml(j.encoder)}</td><td>${escapeHtml(j.reason || (j.transcodeVideo ? 'Video' : 'Copy'))}</td><td>${escapeHtml(j.speed || '—')}</td><td>${escapeHtml(j.fps ?? '—')}</td><td>${escapeHtml(j.outSeconds)}s</td><td>#${escapeHtml(j.startSegment)}</td></tr>`).join('')
-    : '<tr><td colspan="7" class="muted">No active transcode jobs.</td></tr>';
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>aio-transcoder</title>
-<style>
-  :root{color-scheme:dark;--bg:#0b1118;--panel:#121b26;--line:#1f2d3d;--text:#e6edf6;--muted:#8fa2b7;--ok:#10b981;--accent:#60a5fa}
-  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);padding:24px}
-  .wrap{max-width:1040px;margin:0 auto}
-  .top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px;flex-wrap:wrap}
-  h1{font-size:20px;margin:0;display:flex;align-items:center;gap:10px}
-  .pill{font-size:12px;padding:3px 10px;border-radius:999px;background:#0f2a22;color:var(--ok);border:1px solid #1d4d3e}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:20px}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
-  .label{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
-  .val{font-size:22px;font-weight:600;margin-top:4px}
-  .bar{height:6px;background:#1b2836;border-radius:999px;margin-top:8px;overflow:hidden}
-  .bar>span{display:block;height:100%;background:var(--accent);width:${pct}%}
-  table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-  th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line);font-size:13px}
-  th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase}
-  tr:last-child td{border-bottom:none}
-  .muted{color:var(--muted)}
-  button{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:12px}
-</style></head>
-<body><div class="wrap">
-  <div class="top">
-    <h1>aio-transcoder <span class="pill" id="enc">${escapeHtml(snap.encoderMode)}</span> <span class="muted" style="font-size:13px">v${escapeHtml(snap.version)}</span></h1>
-    <button type="button" id="toggle-refresh">Auto-refresh: ON</button>
-  </div>
-  <div class="grid">
-    <div class="card"><div class="label">Active Jobs</div><div class="val" id="jobs">${escapeHtml(snap.activeJobs)} / ${escapeHtml(snap.maxJobs)}</div></div>
-    <div class="card"><div class="label">Segment Cache</div><div class="val" id="cache">${escapeHtml(snap.cacheMb)} / ${escapeHtml(snap.cacheCapMb)} MB</div><div class="bar"><span id="cache-bar"></span></div></div>
-    <div class="card"><div class="label">Probe / VTT Cache</div><div class="val" id="pcache">${escapeHtml(snap.probeCacheSize)} / ${escapeHtml(snap.vttCacheSize)}</div></div>
-    <div class="card"><div class="label">CPU Load (1m)</div><div class="val" id="cpu">${escapeHtml(snap.cpuLoad1m)}</div></div>
-    <div class="card"><div class="label">Free RAM</div><div class="val" id="mem">${escapeHtml(snap.memFreeMb)} MB</div></div>
-  </div>
-  <table>
-    <thead><tr><th>Session</th><th>Encoder</th><th>Reason</th><th>Speed</th><th>FPS</th><th>Encoded</th><th>Start Seg</th></tr></thead>
-    <tbody id="job-rows">${rows}</tbody>
-  </table>
-</div>
-<script>
-(() => {
-  let on = true;
-  const btn = document.getElementById('toggle-refresh');
-  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  btn.addEventListener('click', () => { on = !on; btn.textContent = 'Auto-refresh: ' + (on ? 'ON' : 'OFF'); });
-  setInterval(async () => {
-    if (!on) return;
-    try {
-      const r = await fetch('/api/status', { cache: 'no-store' });
-      if (!r.ok) return;
-      const d = await r.json();
-      document.getElementById('enc').textContent = d.encoderMode;
-      document.getElementById('jobs').textContent = d.activeJobs + ' / ' + d.maxJobs;
-      document.getElementById('cache').textContent = d.cacheMb + ' / ' + d.cacheCapMb + ' MB';
-      document.getElementById('cache-bar').style.width = (d.cacheCapMb > 0 ? Math.min(100, Math.round((d.cacheMb / d.cacheCapMb) * 100)) : 0) + '%';
-      document.getElementById('pcache').textContent = d.probeCacheSize + ' / ' + d.vttCacheSize;
-      document.getElementById('cpu').textContent = d.cpuLoad1m;
-      document.getElementById('mem').textContent = d.memFreeMb + ' MB';
-      const body = document.getElementById('job-rows');
-      if (!d.jobs || !d.jobs.length) {
-        body.innerHTML = '<tr><td colspan="7" class="muted">No active transcode jobs.</td></tr>';
-      } else {
-        body.innerHTML = d.jobs.map((j) => '<tr><td><code>' + esc(j.key) + '</code></td><td>' + esc(j.encoder) + '</td><td>' + esc(j.reason || (j.transcodeVideo ? 'Video' : 'Copy')) + '</td><td>' + esc(j.speed || '—') + '</td><td>' + esc(j.fps ?? '—') + '</td><td>' + esc(j.outSeconds) + 's</td><td>#' + esc(j.startSegment) + '</td></tr>').join('');
-      }
-    } catch (_) {}
-  }, 2000);
-})();
-</script></body></html>`;
 }
 
 function getCachedProbe(cacheKey) {
@@ -238,15 +169,21 @@ function stopProc(session) {
 
 function cleanupSession(key) {
   const s = sessions.get(key);
-  if (!s) return;
+  if (!s) return false;
   sessions.delete(key);
   stopProc(s);
   try {
     fs.rmSync(s.dir, { recursive: true, force: true });
   } catch (_) {}
+  invalidateCacheStats();
+  return true;
 }
 
-function cacheStats() {
+function cacheStats(force = false) {
+  const now = Date.now();
+  if (!force && cachedStatsSnapshot.value && now < cachedStatsSnapshot.expiresAt) {
+    return cachedStatsSnapshot.value;
+  }
   let totalBytes = 0;
   const entries = [];
   for (const s of sessions.values()) {
@@ -266,27 +203,36 @@ function cacheStats() {
       } catch (_) {}
     }
   }
-  return { totalBytes, entries };
+  const value = { totalBytes, entries };
+  cachedStatsSnapshot = { value, expiresAt: now + CACHE_STATS_TTL_MS };
+  return value;
 }
 
 function pruneCacheIfNeeded() {
   try {
-    const stats = cacheStats();
-    let totalBytes = stats.totalBytes;
+    const current = cacheStats(true);
+    let totalBytes = current.totalBytes;
     if (totalBytes <= CACHE_CAP_BYTES) return;
-    stats.entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
-    for (const e of entriesOrEmpty(stats.entries)) {
+    current.entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const e of current.entries) {
       if (totalBytes <= CACHE_CAP_BYTES * 0.8) break;
       try {
         fs.unlinkSync(e.full);
         totalBytes -= e.size;
       } catch (_) {}
     }
+    invalidateCacheStats();
   } catch (_) {}
 }
 
-function entriesOrEmpty(list) {
-  return Array.isArray(list) ? list : [];
+function clearAllCaches() {
+  const stopped = sessions.size;
+  shutdownAllSessions();
+  probeCache.clear();
+  vttCache.clear();
+  cleanupOrphanCacheDirs();
+  invalidateCacheStats();
+  return stopped;
 }
 
 setInterval(() => {
@@ -297,17 +243,10 @@ setInterval(() => {
   pruneCacheIfNeeded();
 }, 15000).unref();
 
-function evictOldestIfNeeded() {
+function evictOldestIfNeeded(incoming = {}) {
   while (sessions.size >= MAX_JOBS) {
-    let oldestKey = null;
-    let oldestTime = Infinity;
-    for (const [k, s] of sessions.entries()) {
-      if (s.lastAccess < oldestTime) {
-        oldestTime = s.lastAccess;
-        oldestKey = k;
-      }
-    }
-    if (oldestKey) cleanupSession(oldestKey);
+    const evictKey = chooseEvictionKey(sessions.entries(), incoming);
+    if (evictKey) cleanupSession(evictKey);
     else break;
   }
 }
@@ -384,6 +323,8 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
     audioCodec: session.audioCodec || 'aac',
     audioChannels: session.audioChannels || 2,
     encoderMode,
+    driDevice: DRI_DEVICE,
+    normalizeAudio: AUDIO_NORMALIZE,
     hdr: session.hdr,
     maxBitrate: session.maxBitrate || MAX_BITRATE,
     maxHeight: session.maxHeight || MAX_HEIGHT,
@@ -396,7 +337,7 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
   });
   proc.stderr?.on('data', (chunk) => {
     const msg = String(chunk).trim();
-    if (msg) console.error(`[transcoder:${session.key}] ${msg}`);
+    if (msg) console.error(`[transcoder:${session.key}] ${redactSensitiveText(msg)}`);
   });
   proc.on('exit', (code) => {
     if (session.proc !== proc) return;
@@ -405,6 +346,7 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
     const segFile = path.join(session.dir, `seg_${String(startSegment).padStart(5, '0')}.ts`);
     if (code && code !== 0 && encoderMode !== 'libx264' && !fs.existsSync(segFile) && !session.fellBackToCpu) {
       console.warn(`[transcoder:${session.key}] Hardware encoder '${encoderMode}' failed (code=${code}); falling back to libx264`);
+      stats.hwFallbacks += 1;
       session.fellBackToCpu = true;
       session.encoderMode = 'libx264';
       spawnFfmpegForSession(session, startSegment, true);
@@ -421,6 +363,8 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
 
 function ensureTranscodeSession({
   key,
+  itemId = '',
+  msId = '',
   inputUrl,
   authHeaders = {},
   transcodeVideo,
@@ -451,11 +395,13 @@ function ensureTranscodeSession({
     }
     return session;
   }
-  evictOldestIfNeeded();
+  evictOldestIfNeeded({ itemId, msId });
   const dir = path.join(CACHE_ROOT, key);
   fs.mkdirSync(dir, { recursive: true });
   session = {
     key,
+    itemId,
+    msId,
     proc: null,
     dir,
     lastAccess: Date.now(),
@@ -495,253 +441,22 @@ function ensureTranscodeSession({
   return session;
 }
 
-function isPrivateOrLocalIp(rawIp) {
-  const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!ip) return true;
-  if (ip === '::1' || ip === '::' || ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) return true;
-  const v4 = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
-  const parts = v4.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return !net.isIPv6(ip);
-  }
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return false;
-}
-
-async function isAllowedImageRedirectTarget(targetUrl) {
-  let parsed;
-  try {
-    parsed = new URL(targetUrl);
-  } catch (_) {
-    return false;
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-  if (AIOMETADATA_URL && parsed.origin === AIOMETADATA_URL.origin) return true;
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
-  if (net.isIP(host)) return !isPrivateOrLocalIp(host);
-  try {
-    const records = await dns.lookup(host, { all: true, verbatim: true });
-    return records.length > 0 && records.every((r) => !isPrivateOrLocalIp(r.address));
-  } catch (_) {
-    return false;
-  }
-}
-
-function buildPosterOrigin(req) {
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-  if (!hostHeader || !/^[A-Za-z0-9.:[\]-]+$/.test(hostHeader)) return '';
-  const protoRaw = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  const proto = protoRaw === 'https' || protoRaw === 'http' ? protoRaw : (req.socket?.encrypted ? 'https' : 'http');
-  return `${proto}://${hostHeader}`;
-}
-
-function rewritePosterUrlsInJson(rawText, req) {
-  if (!AIOMETADATA_URL || !rawText) return rawText;
-  const metaPort = AIOMETADATA_URL.port || (AIOMETADATA_URL.protocol === 'https:' ? '443' : '80');
-  const origin = buildPosterOrigin(req);
-  const replacement = origin ? `${origin}/poster/` : '/poster/';
-  const posterRe = new RegExp(
-    `https?:\\/\\/(?:localhost|127\\.0\\.0\\.1|aiometadata|10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|192\\.168\\.\\d{1,3}\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3}):${metaPort}\\/poster\\/`,
-    'gi'
-  );
-  return rawText.replace(posterRe, replacement);
-}
-
-function proxyToAiometadata(req, res, targetPath) {
-  if (!AIOMETADATA_URL || !AIOMETADATA_AGENT) {
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'AIOMetadata proxy is not configured' }));
-  }
-  const options = {
-    hostname: AIOMETADATA_URL.hostname,
-    port: AIOMETADATA_URL.port || (AIOMETADATA_URL.protocol === 'https:' ? 443 : 80),
-    path: targetPath,
-    method: req.method,
-    agent: AIOMETADATA_AGENT,
-    headers: {
-      ...req.headers,
-      host: `${AIOMETADATA_URL.hostname}:${AIOMETADATA_URL.port || (AIOMETADATA_URL.protocol === 'https:' ? 443 : 80)}`,
-    },
-  };
-  const upstreamReq = AIOMETADATA_TRANSPORT.request(options, (upstreamRes) => {
-    const headers = { ...upstreamRes.headers };
-    const ct = String(headers['content-type'] || '').toLowerCase();
-    if (ct.startsWith('image/') || targetPath.startsWith('/poster/')) {
-      headers['access-control-allow-origin'] = '*';
+function handleActiveEncodingsDelete(req, res, parsedUrl) {
+  const playSessionId = String(parsedUrl.searchParams.get('PlaySessionId') || '').trim();
+  const msId = sanitizeId(parsedUrl.searchParams.get('MediaSourceId') || '');
+  let killed = 0;
+  for (const [key, s] of Array.from(sessions.entries())) {
+    if (playSessionId && key.includes(playSessionId)) {
+      if (cleanupSession(key)) killed += 1;
+    } else if (msId && s.msId === msId) {
+      if (cleanupSession(key)) killed += 1;
+    } else if (!playSessionId && !msId && sessions.size === 1) {
+      if (cleanupSession(key)) killed += 1;
     }
-    res.writeHead(upstreamRes.statusCode || 502, headers);
-    upstreamRes.pipe(res);
-  });
-  upstreamReq.on('error', (err) => {
-    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Upstream aiometadata unreachable', detail: redactSensitiveText(err.message) }));
-  });
-  const abortUpstream = () => {
-    if (!res.writableEnded) upstreamReq.destroy();
-  };
-  req.on('aborted', abortUpstream);
-  res.on('close', abortUpstream);
-  req.pipe(upstreamReq);
-}
-
-async function fetchExternalImageSafe(initialUrl, maxRedirects = 3) {
-  let current = initialUrl;
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const allowed = await isAllowedImageRedirectTarget(current);
-    if (!allowed) return null;
-    const parsed = new URL(current);
-    const transport = parsed.protocol === 'https:' ? https : http;
-    const outcome = await new Promise((resolve) => {
-      const req = transport.request(
-        {
-          hostname: parsed.hostname,
-          port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
-          path: `${parsed.pathname}${parsed.search}`,
-          method: 'GET',
-          timeout: IMAGE_PROXY_TIMEOUT_MS,
-          headers: { 'User-Agent': 'aio-transcoder/image-proxy', Accept: 'image/*,*/*;q=0.8' },
-        },
-        (res) => {
-          const code = res.statusCode || 0;
-          if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
-            res.resume();
-            return resolve({ redirect: new URL(res.headers.location, current).toString() });
-          }
-          const ct = String(res.headers['content-type'] || '').toLowerCase();
-          if (code !== 200 || !ct.startsWith('image/')) {
-            res.resume();
-            return resolve({ fail: true });
-          }
-          const len = Number(res.headers['content-length'] || 0);
-          if (len > IMAGE_PROXY_MAX_BYTES) {
-            res.resume();
-            return resolve({ fail: true });
-          }
-          const chunks = [];
-          let total = 0;
-          res.on('data', (c) => {
-            total += c.length;
-            if (total > IMAGE_PROXY_MAX_BYTES) {
-              req.destroy();
-              return resolve({ fail: true });
-            }
-            chunks.push(c);
-          });
-          res.on('end', () => resolve({
-            status: 200,
-            headers: {
-              'content-type': res.headers['content-type'],
-              'cache-control': res.headers['cache-control'] || 'public, max-age=86400',
-              'access-control-allow-origin': '*',
-            },
-            body: Buffer.concat(chunks),
-          }));
-        }
-      );
-      req.on('timeout', () => { req.destroy(); resolve({ fail: true }); });
-      req.on('error', () => resolve({ fail: true }));
-      req.end();
-    });
-    if (outcome.redirect) {
-      current = outcome.redirect;
-      continue;
-    }
-    return outcome.status === 200 ? outcome : null;
   }
-  return null;
-}
-
-function proxyRequest(req, res) {
-  const isGetImage = IMAGE_PROXY_ENABLED && req.method === 'GET' && /\/Items\/[^/]+\/Images\//i.test(req.url || '');
-  const isRewriteJson = Boolean(AIOMETADATA_URL) && req.method === 'GET' && /^\/jellyfin\//i.test(req.url || '') && !/\/stream(\?|$)/i.test(req.url || '');
-  const reqHeaders = {
-    ...req.headers,
-    host: req.headers.host || `${UPSTREAM_URL.hostname}:${UPSTREAM_URL.port || (UPSTREAM_IS_HTTPS ? 443 : 80)}`,
-  };
-  if (isRewriteJson) reqHeaders['accept-encoding'] = 'identity';
-
-  const options = {
-    hostname: UPSTREAM_URL.hostname,
-    port: UPSTREAM_URL.port || (UPSTREAM_IS_HTTPS ? 443 : 80),
-    path: req.url,
-    method: req.method,
-    agent: UPSTREAM_AGENT,
-    headers: reqHeaders,
-  };
-  const upstreamReq = UPSTREAM_TRANSPORT.request(options, (upstreamRes) => {
-    const code = upstreamRes.statusCode || 502;
-    if (isGetImage && [301, 302, 303, 307, 308].includes(code) && upstreamRes.headers.location) {
-      const targetLoc = new URL(upstreamRes.headers.location, UPSTREAM_URL).toString();
-      upstreamRes.resume();
-      fetchExternalImageSafe(targetLoc).then((img) => {
-        if (res.writableEnded) return;
-        if (img) {
-          res.writeHead(200, { ...img.headers, 'content-length': img.body.length });
-          res.end(img.body);
-          return;
-        }
-        res.writeHead(code, upstreamRes.headers);
-        res.end();
-      });
-      return;
-    }
-
-    const ct = String(upstreamRes.headers['content-type'] || '').toLowerCase();
-    const ce = String(upstreamRes.headers['content-encoding'] || '').toLowerCase();
-    if (isRewriteJson && code === 200 && ct.includes('application/json') && (!ce || ce === 'identity')) {
-      const chunks = [];
-      let total = 0;
-      let overflow = false;
-      const onData = (c) => {
-        total += c.length;
-        if (total > JSON_REWRITE_MAX_BYTES) {
-          overflow = true;
-          upstreamRes.removeListener('data', onData);
-          const headers = { ...upstreamRes.headers };
-          res.writeHead(code, headers);
-          for (const prev of chunks) res.write(prev);
-          chunks.length = 0;
-          res.write(c);
-          upstreamRes.pipe(res);
-          return;
-        }
-        chunks.push(c);
-      };
-      upstreamRes.on('data', onData);
-      upstreamRes.on('end', () => {
-        if (overflow || res.writableEnded) return;
-        const origText = Buffer.concat(chunks).toString('utf8');
-        const nextText = rewritePosterUrlsInJson(origText, req);
-        const out = Buffer.from(nextText, 'utf8');
-        const headers = { ...upstreamRes.headers };
-        delete headers['content-length'];
-        delete headers['transfer-encoding'];
-        headers['content-length'] = out.length;
-        res.writeHead(code, headers);
-        res.end(out);
-      });
-      return;
-    }
-
-    res.writeHead(code, upstreamRes.headers);
-    upstreamRes.pipe(res);
-  });
-  upstreamReq.on('error', (err) => {
-    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Upstream aiostreams unreachable', detail: redactSensitiveText(err.message) }));
-  });
-  const abortUpstream = () => {
-    if (!res.writableEnded) upstreamReq.destroy();
-  };
-  req.on('aborted', abortUpstream);
-  res.on('close', abortUpstream);
-  req.pipe(upstreamReq);
+  stats.killedJobs += killed;
+  res.writeHead(204, { 'Cache-Control': 'no-store' });
+  res.end();
 }
 
 async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/jellyfin') {
@@ -791,8 +506,20 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
       const cleanPrefix = String(routePrefix || '/jellyfin').replace(/\/+$/, '');
       const policy = evaluateDeviceProfile(deviceProfile, ua, authHeader);
       if (upstreamRes.statusCode !== 200 || !isJson || policy.passthrough) {
-        if (upstreamRes.statusCode === 200 && isJson && policy.passthrough && policy.source === 'local-decoder') {
-          console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} prefix=${cleanPrefix} policy=${policy.source} client="${clientName || '?'}"`);
+        if (upstreamRes.statusCode === 200 && isJson && policy.passthrough) {
+          stats.passthroughs += 1;
+          decisionLog.push({
+            itemId,
+            client: clientName || String(ua || '').slice(0, 32),
+            policy: policy.source,
+            source: 'none',
+            action: 'passthrough',
+            reason: 'Direct Play',
+            elapsedMs: 0,
+          });
+          if (policy.source === 'local-decoder') {
+            console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} prefix=${cleanPrefix} policy=${policy.source} client="${clientName || '?'}"`);
+          }
         }
         res.writeHead(upstreamRes.statusCode || 200, upstreamRes.headers);
         res.end(raw);
@@ -825,33 +552,71 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
       const shortUa = String(ua || '').replace(/\s+/g, ' ').slice(0, 60);
       const shortMs = msId.slice(0, 16);
 
-      // Fast path: reuse cache or AIOStreams MediaStreams metadata before spawning ffprobe.
       let analysis = getCachedProbe(cacheKey);
       let analysisSource = analysis ? 'cache' : '';
-      if (!analysis) {
+      if (analysis) {
+        stats.cacheHits += 1;
+      } else {
         const fromMeta = analyzePlaybackInfoMediaStreams(firstMs, { preferredLangs: PREFERRED_LANGS, ...policy });
         if (fromMeta && fromMeta.videoCodec && fromMeta.audioCodec) {
           analysis = fromMeta;
           analysisSource = 'mediaStreams';
+          stats.mediaStreamsHits += 1;
           setCachedProbe(cacheKey, analysis);
         } else {
           analysis = await probeUpstreamStream(probeUrl, req.headers, policy, cacheKey);
-          analysisSource = analysis ? 'ffprobe' : 'none';
-          if (!analysis && fromMeta) {
+          if (analysis) {
+            analysisSource = 'ffprobe';
+            stats.ffprobeHits += 1;
+          } else if (fromMeta) {
             analysis = fromMeta;
             analysisSource = 'mediaStreams-partial';
+            stats.mediaStreamsHits += 1;
+          } else {
+            analysisSource = 'none';
           }
         }
       }
       const elapsedMs = Date.now() - t0;
 
       if (!analysis || (!analysis.transcodeVideo && !analysis.transcodeAudio)) {
+        stats.passthroughs += 1;
+        decisionLog.push({
+          itemId,
+          msId: shortMs,
+          client: clientName || shortUa,
+          policy: policy.source,
+          source: analysisSource,
+          action: 'passthrough',
+          reason: `${analysis?.videoCodec || '?'} / ${analysis?.audioCodec || '?'}`,
+          elapsedMs,
+        });
         console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} ms=${shortMs} prefix=${cleanPrefix} policy=${policy.source} source=${analysisSource} t=${elapsedMs}ms video=${analysis?.videoCodec || '?'} audio=${analysis?.audioCodec || '?'} client="${clientName || '?'}" ua="${shortUa}"`);
         res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
         res.end(raw);
         return;
       }
 
+      const reason = buildTranscodeReason({
+        videoCodec: analysis.videoCodec || '',
+        audioCodec: analysis.audioCodec || '',
+        transcodeVideo: analysis.transcodeVideo,
+        transcodeAudio: analysis.transcodeAudio,
+        audioTarget: policy.audioTarget,
+        audioChannels: policy.audioChannels,
+        hdr: analysis.hdr,
+      });
+      stats.rewrites += 1;
+      decisionLog.push({
+        itemId,
+        msId: shortMs,
+        client: clientName || shortUa,
+        policy: policy.source,
+        source: analysisSource,
+        action: 'rewrite',
+        reason,
+        elapsedMs,
+      });
       console.log(`[transcoder] PlaybackInfo rewrite item=${itemId} ms=${shortMs} prefix=${cleanPrefix} policy=${policy.source} source=${analysisSource} t=${elapsedMs}ms v=${analysis.videoCodec || '?'}(${analysis.transcodeVideo ? 'tx' : 'copy'}) a=${analysis.audioCodec || '?'}(${analysis.transcodeAudio ? policy.audioTarget : 'copy'}) hdr=${analysis.hdr} client="${clientName || '?'}" ua="${shortUa}"`);
       const rewritten = rewritePlaybackInfoForBrowser(payload, {
         itemId,
@@ -890,7 +655,7 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
 
   upstreamReq.on('error', (err) => {
     if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Upstream aiostreams unreachable', detail: err.message }));
+    res.end(JSON.stringify({ error: 'Upstream aiostreams unreachable', detail: redactSensitiveText(err.message) }));
   });
   if (bodyBuf.length) upstreamReq.write(bodyBuf);
   upstreamReq.end();
@@ -995,12 +760,13 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
   if (tail === 'index.m3u8') {
     const vod = buildVodPlaylist(durationSeconds, qs);
     if (vod) {
-      // Lazy-start FFmpeg on the first segment request so preloads/ABR switches don't spawn wasted jobs.
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
       return res.end(vod);
     }
     const session = ensureTranscodeSession({
       key: sessionKey,
+      itemId,
+      msId,
       inputUrl,
       authHeaders: req.headers,
       transcodeVideo,
@@ -1031,6 +797,8 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
     const segNum = Number(segMatch[1]);
     const session = ensureTranscodeSession({
       key: sessionKey,
+      itemId,
+      msId,
       inputUrl,
       authHeaders: req.headers,
       transcodeVideo,
@@ -1113,6 +881,9 @@ function healthSnapshot() {
     service: 'aio-transcoder',
     version: SERVICE_VERSION,
     encoderMode: ENCODER_MODE,
+    driDevice: ENCODER_MODE === 'vaapi' || ENCODER_MODE === 'qsv' ? DRI_DEVICE : null,
+    audioNormalize: AUDIO_NORMALIZE,
+    uptimeSeconds: Math.floor((Date.now() - stats.startedAt) / 1000),
     activeJobs: sessions.size,
     maxJobs: MAX_JOBS,
     probeCacheSize: probeCache.size,
@@ -1122,6 +893,15 @@ function healthSnapshot() {
     preferredLangs: PREFERRED_LANGS,
     cpuLoad1m: Number(os.loadavg()[0].toFixed(2)),
     memFreeMb: Math.round(os.freemem() / (1024 * 1024)),
+    stats: {
+      mediaStreamsHits: stats.mediaStreamsHits,
+      cacheHits: stats.cacheHits,
+      ffprobeHits: stats.ffprobeHits,
+      passthroughs: stats.passthroughs,
+      rewrites: stats.rewrites,
+      hwFallbacks: stats.hwFallbacks,
+      killedJobs: stats.killedJobs,
+    },
     jobs: Array.from(sessions.values()).map((s) => ({
       key: s.key,
       encoder: s.encoderMode,
@@ -1134,6 +914,7 @@ function healthSnapshot() {
       fps: s.progress?.fps || null,
       outSeconds: s.progress?.outSeconds || 0,
     })),
+    recentDecisions: decisionLog.list(),
   };
 }
 
@@ -1149,6 +930,27 @@ function createAppServer() {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(renderDashboardHtml(snap));
     }
+    if (req.method === 'POST' && parsedUrl.pathname === '/api/cache/clear') {
+      if (req.headers['x-transcoder-action'] !== '1') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Missing X-Transcoder-Action header' }));
+      }
+      const stoppedJobs = clearAllCaches();
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify({ ok: true, stoppedJobs }));
+    }
+    const killMatch = req.method === 'POST' && parsedUrl.pathname.match(/^\/api\/jobs\/([^/]+)\/kill$/);
+    if (killMatch) {
+      if (req.headers['x-transcoder-action'] !== '1') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Missing X-Transcoder-Action header' }));
+      }
+      const jobKey = sanitizeId(decodeURIComponent(killMatch[1]));
+      const killed = jobKey ? cleanupSession(jobKey) : false;
+      if (killed) stats.killedJobs += 1;
+      res.writeHead(killed ? 200 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify({ ok: killed, key: jobKey }));
+    }
 
     if (AIOMETADATA_URL && parsedUrl.pathname.startsWith('/poster/')) {
       return proxyToAiometadata(req, res, `${parsedUrl.pathname}${parsedUrl.search}`);
@@ -1160,13 +962,18 @@ function createAppServer() {
 
     const jfRoute = parseJellyfinRoutePrefix(parsedUrl.pathname);
     if (jfRoute) {
-      const itemId = sanitizeId(decodeURIComponent(jfRoute.itemId));
-      if (itemId) {
-        if (jfRoute.kind === 'playbackInfo') {
-          return handlePlaybackInfo(req, res, parsedUrl, itemId, jfRoute.prefix);
-        }
-        if (jfRoute.kind === 'transcode') {
-          return handleTranscodeRequest(req, res, parsedUrl, itemId, jfRoute.tail, jfRoute.prefix);
+      if (jfRoute.kind === 'activeEncodings' && req.method === 'DELETE') {
+        return handleActiveEncodingsDelete(req, res, parsedUrl);
+      }
+      if (jfRoute.itemId) {
+        const itemId = sanitizeId(decodeURIComponent(jfRoute.itemId));
+        if (itemId) {
+          if (jfRoute.kind === 'playbackInfo') {
+            return handlePlaybackInfo(req, res, parsedUrl, itemId, jfRoute.prefix);
+          }
+          if (jfRoute.kind === 'transcode') {
+            return handleTranscodeRequest(req, res, parsedUrl, itemId, jfRoute.tail, jfRoute.prefix);
+          }
         }
       }
     }
@@ -1214,12 +1021,13 @@ if (require.main === module) {
   process.on('SIGTERM', () => onSignal('SIGTERM'));
   process.on('SIGINT', () => onSignal('SIGINT'));
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[aio-transcoder] v${SERVICE_VERSION} listening on :${PORT} -> ${UPSTREAM_URL.origin} (encoder=${ENCODER_MODE}, maxJobs=${MAX_JOBS})`);
+    console.log(`[aio-transcoder] v${SERVICE_VERSION} listening on :${PORT} -> ${UPSTREAM_URL.origin} (encoder=${ENCODER_MODE}, dri=${DRI_DEVICE}, maxJobs=${MAX_JOBS})`);
   });
 }
 
 module.exports = {
   cleanupOrphanCacheDirs,
+  clearAllCaches,
   createAppServer,
   escapeHtml,
   getCachedProbe,

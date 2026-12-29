@@ -51,25 +51,72 @@ Makes movies and shows from AIOStreams play smoothly with sound, subtitles, and 
 
 ---
 
-## Quick Start (Docker Compose)
+## Adding to an Existing AIOStreams Server (3 Steps)
+
+If you already run AIOStreams in Docker, **you do not need to change your domain, Stremio addons, or client logins.** You just put `aio-transcoder` in front of `aiostreams` on the same Docker network.
+
+### 1. Move `aiostreams` off the public host port
+In your existing `docker-compose.yml`, remove (or comment out) the `ports:` mapping on `aiostreams`. It keeps listening on port **`3000`** inside Docker:
 
 ```yaml
 services:
+  aiostreams:
+    image: ghcr.io/viren070/aiostreams:latest
+    container_name: aiostreams
+    # Remove the old host port mapping so transcoder takes it over:
+    # ports:
+    #   - "3000:3000"
+    networks:
+      - aio-net
+
   transcoder:
     image: ghcr.io/ooflyeyesoo/aio-transcoder:latest
+    container_name: aio-transcoder
+    restart: unless-stopped
     ports:
-      - "3001:3001"
+      - "3001:3001"   # Use "3000:3001" if clients previously used port 3000
     environment:
+      - PORT=3001
       - UPSTREAM_URL=http://aiostreams:3000
       - TRANSCODER_HWACCEL=auto
       - TRANSCODER_PREFERRED_LANG=eng,en
       - TRANSCODER_CACHE_MB=1536
-      # Optional: uncomment if you run AIOMetadata and want /poster/ & /aiometa/
-      # proxied over the same HTTPS hostname as AIOStreams (fixes Mixed Content).
+      # Optional: if you also run AIOMetadata, uncomment to proxy /poster/ and
+      # /aiometa/ over the same HTTPS hostname (fixes Mixed Content errors).
       # - AIOMETADATA_URL=http://aiometadata:4005
+    tmpfs:
+      - /tmp/transcode-cache:size=2G,uid=1000,gid=1000
+    # Optional Intel/AMD GPU acceleration (VAAPI / QSV):
+    # devices:
+    #   - /dev/dri:/dev/dri
+    networks:
+      - aio-net
+    depends_on:
+      - aiostreams
+
+networks:
+  aio-net:
 ```
 
-> **Standalone reverse proxy / Cloudflare Tunnel tip:** Point your public hostname to **`http://transcoder:3001`** (not `http://aiostreams:3000`). Leave `AIOMETADATA_URL` unset if you don't use AIOMetadata—everything else works out of the box.
+> **Using an NVIDIA GPU?** Leave out `devices: /dev/dri` and pass `deploy.resources.reservations.devices` (or `gpus: all` with the NVIDIA Container Toolkit). With neither, `aio-transcoder` automatically uses CPU (`libx264`).
+
+### 2. Update your reverse proxy or Cloudflare Tunnel target *(same domain!)*
+- **Using LAN IP / Nginx / Caddy / Traefik / Tailscale on the old host port:** you're already done — `transcoder` now owns that port and forwards everything transparently.
+- **Using a Cloudflare Tunnel (or proxy referencing the Docker service name):** keep your **exact same public domain** (e.g. `https://stream.example.com`) and change only the internal service target from `http://aiostreams:3000` to **`http://transcoder:3001`**.
+- **Using AIOMetadata on HTTPS:** set `AIOMETADATA_URL=http://aiometadata:4005` on `transcoder` (matching the container name/port on the same Docker network). Leave it unset if you don't use AIOMetadata.
+
+### 3. Recreate and verify
+```bash
+docker compose up -d
+```
+- Check `http://<your-server>:3001/health` (or `https://your-domain/health`) — you should see `"status":"ok"` and your detected `encoderMode` (`nvenc`, `qsv`, `vaapi`, or `libx264`).
+- Open `/transcoder/ui` anytime to watch active jobs, cache usage, and why each stream transcoded.
+- Check `docker logs --tail 20 aio-transcoder` when playing a stream — native/desktop apps log `policy=local-decoder` (Direct Play) and browsers log `policy=browser`.
+
+---
+
+### Using AIOStreams All-Local?
+Nothing extra to set up — `aio-transcoder` is already pre-wired on port `3001` and configurable from **Catalog & playback → Playback & Jellyfin** in the Setup Portal.
 
 ---
 

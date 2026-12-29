@@ -20,7 +20,6 @@ const {
   evaluateDeviceProfile,
   makeSessionKey,
   normalizeLangList,
-  parseDeviceProfileRules,
   parseJellyfinRoutePrefix,
   rewritePlaybackInfoForBrowser,
   sanitizeId,
@@ -28,8 +27,7 @@ const {
   verifyStreamToken,
 } = require('./codec_policy');
 
-const SERVICE_VERSION = '1.3.1';
-const DEVICE_RULES = parseDeviceProfileRules(process.env.TRANSCODER_DEVICE_PROFILES || '');
+const SERVICE_VERSION = '1.3.2';
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');
 const CACHE_ROOT = process.env.TRANSCODER_CACHE_DIR || path.join(os.tmpdir(), 'transcode-cache');
@@ -481,9 +479,8 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
       const raw = Buffer.concat(chunks);
       const isJson = String(upstreamRes.headers['content-type'] || '').includes('application/json');
       const ua = req.headers['user-agent'];
-      const deviceHint = String(req.headers['x-device-name'] || parsedUrl.searchParams.get('DeviceId') || bodyJson?.DeviceId || '');
       const cleanPrefix = String(routePrefix || '/jellyfin').replace(/\/+$/, '');
-      const policy = evaluateDeviceProfile(deviceProfile, ua, { deviceRules: DEVICE_RULES, routePrefix: cleanPrefix, deviceHint });
+      const policy = evaluateDeviceProfile(deviceProfile, ua);
       if (upstreamRes.statusCode !== 200 || !isJson || policy.passthrough) {
         res.writeHead(upstreamRes.statusCode || 200, upstreamRes.headers);
         res.end(raw);
@@ -755,7 +752,6 @@ function healthSnapshot() {
     service: 'aio-transcoder',
     version: SERVICE_VERSION,
     encoderMode: ENCODER_MODE,
-    deviceProfileRules: DEVICE_RULES.length,
     activeJobs: sessions.size,
     maxJobs: MAX_JOBS,
     probeCacheSize: probeCache.size,

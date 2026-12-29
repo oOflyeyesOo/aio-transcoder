@@ -19,7 +19,6 @@ const {
   makeSessionKey,
   needsAudioTranscode,
   needsVideoTranscode,
-  parseDeviceProfileRules,
   parseJellyfinRoutePrefix,
   parseProgressChunk,
   rewritePlaybackInfoForBrowser,
@@ -176,14 +175,14 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
-    assert.equal(body.version, '1.3.1');
+    assert.equal(body.version, '1.3.2');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
     assert.equal(typeof body.vttCacheSize, 'number');
 
     const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
     assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).version, '1.3.1');
+    assert.equal((await statusRes.json()).version, '1.3.2');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);
@@ -267,12 +266,7 @@ test('parseJellyfinRoutePrefix handles profile-scoped /jellyfin/<uuid>/<enc>/ UR
   assert.ok(prefixed.MediaSources[0].TranscodingUrl.startsWith('/jellyfin/abc-uuid/enc-pw/Videos/ep2/transcode/master.m3u8'));
 });
 
-test('DeviceProfile TV negotiation, named presets, and AC3 5.1 surround remux work together', () => {
-  const rules = parseDeviceProfileRules('tizen:tv-safe,livingroom:tv-ac3,shield:direct');
-
-  // Shield rule forces untouched Direct Play
-  assert.equal(evaluateDeviceProfile({ DirectPlayProfiles: [{ VideoCodec: 'h264' }] }, 'ShieldTV', { deviceRules: rules }).passthrough, true);
-
+test('Automatic DeviceProfile TV negotiation, local-decoder passthrough, and AC3 5.1 surround remux work together', () => {
   // Local-decoder apps (Infuse, Kodi, Jellyfin Media Player, Swiftfin) stay untouched automatically
   for (const appUa of ['Infuse/7.7', 'Kodi/21.0', 'JellyfinMediaPlayer/1.11.1', 'Swiftfin/1.2', 'mpv/0.38']) {
     const p = evaluateDeviceProfile({ DirectPlayProfiles: [{ VideoCodec: 'h264', AudioCodec: 'aac' }] }, appUa);
@@ -280,15 +274,9 @@ test('DeviceProfile TV negotiation, named presets, and AC3 5.1 surround remux wo
     assert.equal(p.source, 'local-decoder', appUa);
   }
 
-  // Tizen rule overrides lying DeviceProfile to H.264 1080p SDR + AAC 2.0
-  const tizen = evaluateDeviceProfile({ DirectPlayProfiles: [{ VideoCodec: 'hevc', AudioCodec: 'truehd' }] }, 'Mozilla/5.0 SMART-TV Tizen 7.0', { deviceRules: rules });
-  assert.equal(tizen.maxHeight, 1080);
-  assert.equal(tizen.audioTarget, 'aac');
-  assert.equal(tizen.allowHevc, false);
-
   // Automatic DeviceProfile negotiation: TV supports HEVC + AC3/EAC3/AAC (no DTS/TrueHD)
   const tvProfile = { DirectPlayProfiles: [{ VideoCodec: 'h264,hevc', AudioCodec: 'aac,ac3,eac3' }] };
-  const tvPolicy = evaluateDeviceProfile(tvProfile, 'JellyfinRoku/3.1', { deviceRules: rules });
+  const tvPolicy = evaluateDeviceProfile(tvProfile, 'JellyfinRoku/3.1');
   assert.equal(tvPolicy.passthrough, false);
   assert.equal(tvPolicy.allowHevc, true);
   assert.equal(tvPolicy.audioTarget, 'ac3');

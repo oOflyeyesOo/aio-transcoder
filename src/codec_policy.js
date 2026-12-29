@@ -11,46 +11,6 @@ const LOCAL_DECODER_CLIENT_RE = /(infuse|kodi|mpv|vlc|stremio|jellyfin\s*media\s
 const BROWSER_UA_RE = /(mozilla\/.*(chrome|firefox|safari|edg|opr))/i;
 const SEGMENT_DURATION = 4;
 
-const DEVICE_PRESETS = {
-  browser: {
-    name: 'browser',
-    passthrough: false,
-    allowHevc: false,
-    allow10Bit: false,
-    allowedVideo: BROWSER_SAFE_VIDEO,
-    allowedAudio: BROWSER_SAFE_AUDIO,
-    audioTarget: 'aac',
-    audioChannels: 2,
-    maxHeight: 0,
-  },
-  'tv-ac3': {
-    name: 'tv-ac3',
-    passthrough: false,
-    allowHevc: true,
-    allow10Bit: true,
-    allowedVideo: new Set(['h264', 'hevc', 'h265', 'vp9', 'av1']),
-    allowedAudio: new Set(['aac', 'mp3', 'ac3', 'eac3', 'opus', 'flac']),
-    audioTarget: 'ac3',
-    audioChannels: 6,
-    maxHeight: 0,
-  },
-  'tv-safe': {
-    name: 'tv-safe',
-    passthrough: false,
-    allowHevc: false,
-    allow10Bit: false,
-    allowedVideo: new Set(['h264']),
-    allowedAudio: new Set(['aac', 'mp3', 'ac3']),
-    audioTarget: 'aac',
-    audioChannels: 2,
-    maxHeight: 1080,
-  },
-  direct: {
-    name: 'direct',
-    passthrough: true,
-  },
-};
-
 function normalizeCodecAlias(codec) {
   const c = String(codec || '').trim().toLowerCase();
   if (c === 'h265') return 'hevc';
@@ -61,35 +21,19 @@ function normalizeCodecAlias(codec) {
   return c;
 }
 
-function parseDeviceProfileRules(raw) {
-  const rules = [];
-  for (const part of String(raw || '').split(',')) {
-    const trimmed = part.trim();
-    if (!trimmed || !trimmed.includes(':')) continue;
-    const idx = trimmed.lastIndexOf(':');
-    const match = trimmed.slice(0, idx).trim().toLowerCase();
-    const preset = trimmed.slice(idx + 1).trim().toLowerCase();
-    if (match && DEVICE_PRESETS[preset]) {
-      rules.push({ match, preset });
-    }
-  }
-  return rules;
-}
-
-function evaluateDeviceProfile(deviceProfile, ua, { deviceRules = [], routePrefix = '', deviceHint = '' } = {}) {
-  const haystack = `${ua || ''} ${routePrefix || ''} ${deviceHint || ''}`.toLowerCase();
-  for (const rule of deviceRules) {
-    if (rule && rule.match && haystack.includes(rule.match)) {
-      const p = DEVICE_PRESETS[rule.preset];
-      if (p) return { ...p, source: `rule:${rule.match}->${rule.preset}` };
-    }
-  }
-
+function evaluateDeviceProfile(deviceProfile, ua) {
   if (isBrowserUserAgent(ua)) {
     const allowHevc = browserSupportsHevc(deviceProfile, ua);
     return {
-      ...DEVICE_PRESETS.browser,
+      name: 'browser',
+      passthrough: false,
       allowHevc,
+      allow10Bit: false,
+      allowedVideo: BROWSER_SAFE_VIDEO,
+      allowedAudio: BROWSER_SAFE_AUDIO,
+      audioTarget: 'aac',
+      audioChannels: 2,
+      maxHeight: 0,
       source: 'browser',
     };
   }
@@ -659,7 +603,6 @@ function verifyStreamToken(token, secret, nowMs = Date.now()) {
 }
 
 module.exports = {
-  DEVICE_PRESETS,
   SEGMENT_DURATION,
   analyzePlaybackInfoMediaStreams,
   analyzeStreams,
@@ -677,7 +620,6 @@ module.exports = {
   needsVideoTranscode,
   normalizeCodecAlias,
   normalizeLangList,
-  parseDeviceProfileRules,
   parseJellyfinRoutePrefix,
   parseProgressChunk,
   rewritePlaybackInfoForBrowser,

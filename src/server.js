@@ -11,6 +11,7 @@ const { URL } = require('node:url');
 const { detectEncoderMode } = require('./gpu_probe');
 const {
   SEGMENT_DURATION,
+  analyzePlaybackInfoMediaStreams,
   analyzeStreams,
   browserSupportsHevc,
   buildFfmpegArgs,
@@ -20,13 +21,14 @@ const {
   isBrowserUserAgent,
   makeSessionKey,
   normalizeLangList,
+  parseJellyfinRoutePrefix,
   rewritePlaybackInfoForBrowser,
   sanitizeId,
   signStreamToken,
   verifyStreamToken,
 } = require('./codec_policy');
 
-const SERVICE_VERSION = '1.2.0';
+const SERVICE_VERSION = '1.2.1';
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');
 const CACHE_ROOT = process.env.TRANSCODER_CACHE_DIR || path.join(os.tmpdir(), 'transcode-cache');
@@ -84,7 +86,7 @@ function setCachedVtt(cacheKey, body) {
 
 function formatAuthHeadersForFfmpeg(authHeaders = {}) {
   return Object.entries(authHeaders)
-    .filter(([k, v]) => /^(authorization|x-emby-token|x-mediabrowser-token)$/i.test(k) && typeof v === 'string')
+    .filter(([k, v]) => /^(authorization|x-emby-authorization|x-emby-token|x-mediabrowser-token|cookie)$/i.test(k) && typeof v === 'string')
     .map(([k, v]) => `${k}: ${v}`)
     .join('\r\n');
 }
@@ -280,13 +282,16 @@ function probeUpstreamStream(streamUrl, authHeaders = {}, allowHevc = false, cac
       '-print_format', 'json',
       '-show_format',
       '-show_streams',
-      '-analyzeduration', '2000000',
-      '-probesize', '2000000',
+      '-analyzeduration', '4000000',
+      '-probesize', '4000000',
     ];
     if (headerLines) args.push('-headers', `${headerLines}\r\n`);
     args.push(streamUrl);
-    execFile('ffprobe', args, { timeout: 7000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
-      if (err || !stdout) return resolve(null);
+    execFile('ffprobe', args, { timeout: 15000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      if (err || !stdout) {
+        console.warn(`[transcoder] ffprobe failed for ${streamUrl}: ${err ? err.message : 'empty output'}`);
+        return resolve(null);
+      }
       try {
         const analysis = analyzeStreams(JSON.parse(stdout), { preferredLangs: PREFERRED_LANGS, allowHevc });
         if (cacheKey) setCachedProbe(cacheKey, analysis);
@@ -430,7 +435,7 @@ function proxyRequest(req, res) {
   req.pipe(upstreamReq);
 }
 
-async function handlePlaybackInfo(req, res, parsedUrl, itemId) {
+async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/jellyfin') {
   const bodyChunks = [];
   for await (const chunk of req) bodyChunks.push(chunk);
   const bodyBuf = Buffer.concat(bodyChunks);
@@ -493,19 +498,28 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId) {
 
       const apiKey = parsedUrl.searchParams.get('api_key') || parsedUrl.searchParams.get('ApiKey') || '';
       const keyQs = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : '';
-      const probeUrl = `${UPSTREAM_URL.origin}/jellyfin/Videos/${encodeURIComponent(itemId)}/stream?MediaSourceId=${encodeURIComponent(msId)}&Static=true${keyQs}`;
+      const cleanPrefix = String(routePrefix || '/jellyfin').replace(/\/+$/, '');
+      const probeUrl = `${UPSTREAM_URL.origin}${cleanPrefix}/Videos/${encodeURIComponent(itemId)}/stream?MediaSourceId=${encodeURIComponent(msId)}&Static=true${keyQs}`;
       const allowHevc = browserSupportsHevc(deviceProfile, ua);
-      const cacheKey = `${itemId}:${msId}:${allowHevc ? 1 : 0}`;
-      const analysis = await probeUpstreamStream(probeUrl, req.headers, allowHevc, cacheKey);
+      const cacheKey = `${cleanPrefix}:${itemId}:${msId}:${allowHevc ? 1 : 0}`;
+      let analysis = await probeUpstreamStream(probeUrl, req.headers, allowHevc, cacheKey);
+      let analysisSource = 'ffprobe';
+      if (!analysis) {
+        analysis = analyzePlaybackInfoMediaStreams(firstMs, { preferredLangs: PREFERRED_LANGS, allowHevc });
+        analysisSource = 'mediaStreams';
+      }
 
       if (!analysis || (!analysis.transcodeVideo && !analysis.transcodeAudio)) {
+        console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} prefix=${cleanPrefix} source=${analysis ? analysisSource : 'none'} video=${analysis?.videoCodec || '?'} audio=${analysis?.audioCodec || '?'}`);
         res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
         res.end(raw);
         return;
       }
 
+      console.log(`[transcoder] PlaybackInfo rewrite item=${itemId} prefix=${cleanPrefix} source=${analysisSource} v=${analysis.videoCodec || '?'}(${analysis.transcodeVideo ? 'tx' : 'copy'}) a=${analysis.audioCodec || '?'}(${analysis.transcodeAudio ? 'aac' : 'copy'}) hdr=${analysis.hdr}`);
       const rewritten = rewritePlaybackInfoForBrowser(payload, {
         itemId,
+        routePrefix: cleanPrefix,
         transcodeVideo: analysis.transcodeVideo,
         transcodeAudio: analysis.transcodeAudio,
         durationSeconds: analysis.durationSeconds,
@@ -559,7 +573,7 @@ function handleSubtitleVtt(res, inputUrl, subIndex, authHeaders = {}, cacheKey =
   });
 }
 
-async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail) {
+async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePrefix = '/jellyfin') {
   const msId = sanitizeId(parsedUrl.searchParams.get('MediaSourceId') || itemId);
   if (!msId) {
     res.writeHead(400);
@@ -567,7 +581,8 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail) {
   }
   const apiKey = parsedUrl.searchParams.get('api_key') || '';
   const keyQs = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : '';
-  const inputUrl = `${UPSTREAM_URL.origin}/jellyfin/Videos/${encodeURIComponent(itemId)}/stream?MediaSourceId=${encodeURIComponent(msId)}&Static=true${keyQs}`;
+  const cleanPrefix = String(routePrefix || '/jellyfin').replace(/\/+$/, '');
+  const inputUrl = `${UPSTREAM_URL.origin}${cleanPrefix}/Videos/${encodeURIComponent(itemId)}/stream?MediaSourceId=${encodeURIComponent(msId)}&Static=true${keyQs}`;
 
   const subMatch = tail.match(/^sub_(\d+)\.vtt$/);
   if (subMatch) {
@@ -751,16 +766,17 @@ function createAppServer() {
       return res.end(renderDashboardHtml(snap));
     }
 
-    const pbMatch = parsedUrl.pathname.match(/^\/(?:jellyfin\/)?Items\/([^/]+)\/PlaybackInfo$/i);
-    if (pbMatch) {
-      const itemId = sanitizeId(decodeURIComponent(pbMatch[1]));
-      if (itemId) return handlePlaybackInfo(req, res, parsedUrl, itemId);
-    }
-
-    const tcMatch = parsedUrl.pathname.match(/^\/(?:jellyfin\/)?Videos\/([^/]+)\/transcode\/([^/]+)$/i);
-    if (tcMatch) {
-      const itemId = sanitizeId(decodeURIComponent(tcMatch[1]));
-      if (itemId) return handleTranscodeRequest(req, res, parsedUrl, itemId, tcMatch[2]);
+    const jfRoute = parseJellyfinRoutePrefix(parsedUrl.pathname);
+    if (jfRoute) {
+      const itemId = sanitizeId(decodeURIComponent(jfRoute.itemId));
+      if (itemId) {
+        if (jfRoute.kind === 'playbackInfo') {
+          return handlePlaybackInfo(req, res, parsedUrl, itemId, jfRoute.prefix);
+        }
+        if (jfRoute.kind === 'transcode') {
+          return handleTranscodeRequest(req, res, parsedUrl, itemId, jfRoute.tail, jfRoute.prefix);
+        }
+      }
     }
 
     const signedMatch = parsedUrl.pathname.match(/^\/transcode\/(stream\.m3u8|seg_\d{5}\.ts)$/);

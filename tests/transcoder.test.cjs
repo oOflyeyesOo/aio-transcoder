@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 
 const { detectEncoderMode } = require('../src/gpu_probe.js');
 const {
+  analyzePlaybackInfoMediaStreams,
   analyzeStreams,
   browserSupportsHevc,
   buildFfmpegArgs,
@@ -17,6 +18,7 @@ const {
   makeSessionKey,
   needsAudioTranscode,
   needsVideoTranscode,
+  parseJellyfinRoutePrefix,
   parseProgressChunk,
   rewritePlaybackInfoForBrowser,
   sanitizeId,
@@ -172,14 +174,14 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
-    assert.equal(body.version, '1.2.0');
+    assert.equal(body.version, '1.2.1');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
     assert.equal(typeof body.vttCacheSize, 'number');
 
     const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
     assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).version, '1.2.0');
+    assert.equal((await statusRes.json()).version, '1.2.1');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);
@@ -232,4 +234,33 @@ test('makeSessionKey, scaleBitrate, createProgressParser, burn-in rewrite, vttCa
   setCachedVtt('item1:ms1:3', 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n');
   assert.ok(getCachedVtt('item1:ms1:3').includes('WEBVTT'));
   assert.equal(escapeHtml('<script>alert("x")</script>'), '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
+});
+
+test('parseJellyfinRoutePrefix handles profile-scoped /jellyfin/<uuid>/<enc>/ URLs and MediaStreams fallback', () => {
+  const pb1 = parseJellyfinRoutePrefix('/jellyfin/Items/ep1/PlaybackInfo');
+  assert.deepEqual(pb1, { kind: 'playbackInfo', prefix: '/jellyfin', itemId: 'ep1' });
+
+  const pb2 = parseJellyfinRoutePrefix('/jellyfin/abc-uuid/enc-pw/Items/ep2/PlaybackInfo');
+  assert.deepEqual(pb2, { kind: 'playbackInfo', prefix: '/jellyfin/abc-uuid/enc-pw', itemId: 'ep2' });
+
+  const tc = parseJellyfinRoutePrefix('/jellyfin/abc-uuid/enc-pw/Videos/ep2/transcode/master.m3u8');
+  assert.deepEqual(tc, { kind: 'transcode', prefix: '/jellyfin/abc-uuid/enc-pw', itemId: 'ep2', tail: 'master.m3u8' });
+
+  const fallback = analyzePlaybackInfoMediaStreams({
+    RunTimeTicks: 36000000000,
+    MediaStreams: [
+      { Type: 'Video', Index: 0, Codec: 'hevc', VideoRange: 'HDR' },
+      { Type: 'Audio', Index: 1, Codec: 'eac3', Language: 'eng', IsDefault: true },
+    ],
+  });
+  assert.equal(fallback.transcodeVideo, true);
+  assert.equal(fallback.transcodeAudio, true);
+  assert.equal(fallback.hdr, true);
+  assert.equal(fallback.durationSeconds, 3600);
+
+  const prefixed = rewritePlaybackInfoForBrowser(
+    { MediaSources: [{ Id: 'ms2', SupportsDirectPlay: true, SupportsTranscoding: false, MediaStreams: [] }] },
+    { itemId: 'ep2', routePrefix: '/jellyfin/abc-uuid/enc-pw', transcodeVideo: true, transcodeAudio: true }
+  );
+  assert.ok(prefixed.MediaSources[0].TranscodingUrl.startsWith('/jellyfin/abc-uuid/enc-pw/Videos/ep2/transcode/master.m3u8'));
 });

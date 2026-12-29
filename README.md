@@ -6,7 +6,7 @@
 
 Makes movies and shows from AIOStreams play smoothly with sound, subtitles, and accurate colors right in your web browser.
 
-![Version](https://img.shields.io/badge/version-v1.2.0-10B981?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.2.1-10B981?style=flat-square)
 ![For AIOStreams](https://img.shields.io/badge/Built%20for-AIOStreams%20%26%20All--Local-6366F1?style=flat-square)
 ![Container](https://img.shields.io/badge/ghcr.io-aio--transcoder-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![Hardware](https://img.shields.io/badge/HW%20Accel-NVENC%20%7C%20QSV%20%7C%20VAAPI%20%7C%20CPU-7C3AED?style=flat-square)

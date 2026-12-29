@@ -101,6 +101,61 @@ function extractSubtitleStreams(streams) {
   return out;
 }
 
+function analyzePlaybackInfoMediaStreams(mediaSource, { preferredLangs = ['eng', 'en'], allowHevc = false } = {}) {
+  const rawStreams = Array.isArray(mediaSource?.MediaStreams) ? mediaSource.MediaStreams : [];
+  if (!rawStreams.length) return null;
+  const videoRaw = rawStreams.find((s) => String(s?.Type || '').toLowerCase() === 'video') || null;
+  const audioRaws = rawStreams.filter((s) => String(s?.Type || '').toLowerCase() === 'audio');
+  if (!videoRaw && !audioRaws.length) return null;
+  const fakeStreams = [];
+  if (videoRaw) {
+    fakeStreams.push({
+      index: Number.isInteger(videoRaw.Index) ? videoRaw.Index : 0,
+      codec_type: 'video',
+      codec_name: videoRaw.Codec || '',
+      profile: videoRaw.Profile || '',
+      pix_fmt: videoRaw.PixelFormat || (String(videoRaw.VideoRange || '').toUpperCase().includes('HDR') ? 'yuv420p10le' : ''),
+      height: Number(videoRaw.Height || 0) || 0,
+      color_transfer: String(videoRaw.VideoRangeType || videoRaw.VideoRange || '').toUpperCase().includes('HDR') ? 'smpte2084' : '',
+    });
+  }
+  for (const a of audioRaws) {
+    fakeStreams.push({
+      index: Number.isInteger(a.Index) ? a.Index : undefined,
+      codec_type: 'audio',
+      codec_name: a.Codec || '',
+      tags: { language: a.Language || '' },
+      disposition: { default: a.IsDefault ? 1 : 0 },
+    });
+  }
+  for (const sub of rawStreams.filter((s) => String(s?.Type || '').toLowerCase() === 'subtitle')) {
+    fakeStreams.push({
+      index: Number.isInteger(sub.Index) ? sub.Index : undefined,
+      codec_type: 'subtitle',
+      codec_name: sub.Codec || '',
+      tags: { language: sub.Language || '', title: sub.DisplayTitle || sub.Title || '' },
+      disposition: { default: sub.IsDefault ? 1 : 0, forced: sub.IsForced ? 1 : 0 },
+    });
+  }
+  const runTicks = Number(mediaSource?.RunTimeTicks || 0);
+  const durationSeconds = Number.isFinite(runTicks) && runTicks > 0 ? runTicks / 10000000 : 0;
+  return analyzeStreams({ streams: fakeStreams, format: { duration: durationSeconds } }, { preferredLangs, allowHevc });
+}
+
+function parseJellyfinRoutePrefix(pathname) {
+  const pbMatch = String(pathname || '').match(/^(\/(?:jellyfin(?:\/[^/]+\/[^/]+)?))\/Items\/([^/]+)\/PlaybackInfo$/i)
+    || String(pathname || '').match(/^()\/Items\/([^/]+)\/PlaybackInfo$/i);
+  if (pbMatch) {
+    return { kind: 'playbackInfo', prefix: pbMatch[1] || '/jellyfin', itemId: pbMatch[2] };
+  }
+  const tcMatch = String(pathname || '').match(/^(\/(?:jellyfin(?:\/[^/]+\/[^/]+)?))\/Videos\/([^/]+)\/transcode\/([^/]+)$/i)
+    || String(pathname || '').match(/^()\/Videos\/([^/]+)\/transcode\/([^/]+)$/i);
+  if (tcMatch) {
+    return { kind: 'transcode', prefix: tcMatch[1] || '/jellyfin', itemId: tcMatch[2], tail: tcMatch[3] };
+  }
+  return null;
+}
+
 function analyzeStreams(probeJson, { preferredLangs = ['eng', 'en'], allowHevc = false } = {}) {
   const streams = Array.isArray(probeJson?.streams) ? probeJson.streams : [];
   const video = streams.find((s) => s && s.codec_type === 'video') || null;
@@ -293,6 +348,7 @@ function rewritePlaybackInfoForBrowser(
   payload,
   {
     itemId,
+    routePrefix = '/jellyfin',
     transcodeVideo,
     transcodeAudio,
     durationSeconds = 0,
@@ -307,6 +363,7 @@ function rewritePlaybackInfoForBrowser(
   if (!payload || !Array.isArray(payload.MediaSources) || !payload.MediaSources.length) {
     return payload;
   }
+  const prefix = String(routePrefix || '/jellyfin').replace(/\/+$/, '');
   const burnSub = Number.isInteger(requestedSubtitleIndex)
     ? subtitles.find((s) => s.index === requestedSubtitleIndex && s.isBitmap)
     : null;
@@ -328,7 +385,7 @@ function rewritePlaybackInfoForBrowser(
     ms.SupportsTranscoding = true;
     ms.TranscodingSubProtocol = 'hls';
     ms.TranscodingContainer = 'ts';
-    ms.TranscodingUrl = `/jellyfin/Videos/${encodeURIComponent(itemId)}/transcode/master.m3u8?MediaSourceId=${encodeURIComponent(msId)}&v=${effectiveTranscodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durParam}${audParam}${subParam}${hdrParam}${keyParam}`;
+    ms.TranscodingUrl = `${prefix}/Videos/${encodeURIComponent(itemId)}/transcode/master.m3u8?MediaSourceId=${encodeURIComponent(msId)}&v=${effectiveTranscodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durParam}${audParam}${subParam}${hdrParam}${keyParam}`;
     if (Array.isArray(subtitles) && subtitles.length) {
       const existing = Array.isArray(ms.MediaStreams) ? ms.MediaStreams.filter((s) => s.Type !== 'Subtitle') : [];
       for (const sub of subtitles) {
@@ -355,7 +412,7 @@ function rewritePlaybackInfoForBrowser(
             IsForced: sub.isForced,
             IsExternal: true,
             DeliveryMethod: 'External',
-            DeliveryUrl: `/jellyfin/Videos/${encodeURIComponent(itemId)}/transcode/sub_${sub.index}.vtt?MediaSourceId=${encodeURIComponent(msId)}${keyParam}`,
+            DeliveryUrl: `${prefix}/Videos/${encodeURIComponent(itemId)}/transcode/sub_${sub.index}.vtt?MediaSourceId=${encodeURIComponent(msId)}${keyParam}`,
           });
         }
       }
@@ -430,6 +487,7 @@ function verifyStreamToken(token, secret, nowMs = Date.now()) {
 
 module.exports = {
   SEGMENT_DURATION,
+  analyzePlaybackInfoMediaStreams,
   analyzeStreams,
   browserSupportsHevc,
   buildFfmpegArgs,
@@ -443,6 +501,7 @@ module.exports = {
   needsAudioTranscode,
   needsVideoTranscode,
   normalizeLangList,
+  parseJellyfinRoutePrefix,
   parseProgressChunk,
   rewritePlaybackInfoForBrowser,
   sanitizeId,

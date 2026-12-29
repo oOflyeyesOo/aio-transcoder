@@ -176,14 +176,14 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
-    assert.equal(body.version, '1.3.0');
+    assert.equal(body.version, '1.3.1');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
     assert.equal(typeof body.vttCacheSize, 'number');
 
     const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
     assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).version, '1.3.0');
+    assert.equal((await statusRes.json()).version, '1.3.1');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);
@@ -272,6 +272,13 @@ test('DeviceProfile TV negotiation, named presets, and AC3 5.1 surround remux wo
 
   // Shield rule forces untouched Direct Play
   assert.equal(evaluateDeviceProfile({ DirectPlayProfiles: [{ VideoCodec: 'h264' }] }, 'ShieldTV', { deviceRules: rules }).passthrough, true);
+
+  // Local-decoder apps (Infuse, Kodi, Jellyfin Media Player, Swiftfin) stay untouched automatically
+  for (const appUa of ['Infuse/7.7', 'Kodi/21.0', 'JellyfinMediaPlayer/1.11.1', 'Swiftfin/1.2', 'mpv/0.38']) {
+    const p = evaluateDeviceProfile({ DirectPlayProfiles: [{ VideoCodec: 'h264', AudioCodec: 'aac' }] }, appUa);
+    assert.equal(p.passthrough, true, appUa);
+    assert.equal(p.source, 'local-decoder', appUa);
+  }
 
   // Tizen rule overrides lying DeviceProfile to H.264 1080p SDR + AAC 2.0
   const tizen = evaluateDeviceProfile({ DirectPlayProfiles: [{ VideoCodec: 'hevc', AudioCodec: 'truehd' }] }, 'Mozilla/5.0 SMART-TV Tizen 7.0', { deviceRules: rules });

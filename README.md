@@ -6,7 +6,7 @@
 
 Makes movies and shows from AIOStreams play smoothly with sound, subtitles, and accurate colors right in your web browser.
 
-![Version](https://img.shields.io/badge/version-v1.3.0-10B981?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.3.1-10B981?style=flat-square)
 ![For AIOStreams](https://img.shields.io/badge/Built%20for-AIOStreams%20%26%20All--Local-6366F1?style=flat-square)
 ![Container](https://img.shields.io/badge/ghcr.io-aio--transcoder-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![Hardware](https://img.shields.io/badge/HW%20Accel-NVENC%20%7C%20QSV%20%7C%20VAAPI%20%7C%20CPU-7C3AED?style=flat-square)
@@ -26,8 +26,8 @@ Makes movies and shows from AIOStreams play smoothly with sound, subtitles, and 
 
 | What you get | How it works under the hood |
 | :--- | :--- |
-| **Smart TV & player support** | Negotiates codecs from any client's `DeviceProfile` (`VideoCodec`, `AudioCodec`, `MaxStreamingBitrate`) and converts `DTS`/`TrueHD` → **`AC3 5.1`** surround when supported, plus optional per-device overrides (`TRANSCODER_DEVICE_PROFILES`). |
-| **Untouched native playback** | Clients advertising full support (Stremio Desktop, Infuse, Shield, Jellyfin Media Player, Kodi) pass straight through with zero re-encoding. |
+| **Smart TV & player support** | Automatically negotiates codecs from any TV/client's `DeviceProfile` (`VideoCodec`, `AudioCodec`, `MaxStreamingBitrate`) — keeping 4K HEVC untouched on capable TVs and converting `DTS`/`TrueHD` → **`AC3 5.1`** when supported — plus optional per-device overrides (`TRANSCODER_DEVICE_PROFILES`). |
+| **Untouched local-decoder apps** | Players with their own built-in decoders (Infuse, Kodi, mpv, VLC, Jellyfin Media Player, Swiftfin, Stremio Desktop, etc.) automatically pass straight through with zero re-encoding. |
 | **Fixes silent browser audio** | Remuxes unsupported audio (**AC3, E-AC3 / DD+, DTS, TrueHD**) to stereo **AAC** (`-c:v copy -c:a aac`) without touching video quality, with preferred-language selection. |
 | **Fixes black screens & playback failures** | Transcodes incompatible video (**HEVC / 10-bit**) on demand to H.264, supporting both `/jellyfin/Items/...` and profile-scoped `/jellyfin/<uuid>/<enc>/Items/...` URLs. |
 | **Natural colors for HDR movies** | Detects **HDR10 / HLG / Dolby Vision** (`smpte2084`, `arib-std-b67`, `dovi`) and applies `zscale` + `hable` tone-mapping to SDR (`bt709`) before hardware upload. |

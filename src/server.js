@@ -28,7 +28,7 @@ const {
   verifyStreamToken,
 } = require('./codec_policy');
 
-const SERVICE_VERSION = '1.3.0';
+const SERVICE_VERSION = '1.3.1';
 const DEVICE_RULES = parseDeviceProfileRules(process.env.TRANSCODER_DEVICE_PROFILES || '');
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');

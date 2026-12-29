@@ -13,55 +13,43 @@ Makes movies and shows from AIOStreams play smoothly with sound, subtitles, and 
 
 </div>
 
-> **Note:** `aio-transcoder` is **not** a standalone media server like Plex or Jellyfin, and it does not find or host movies. It sits quietly in front of **AIOStreams** so your existing AIOStreams links and built-in Web Player work cleanly in web browsers too.
+> **Note:** `aio-transcoder` is **not** a standalone media server or content source. It sits on port **`:3001`** in front of `aiostreams:3000` so native apps keep untouched Direct Play while web browsers automatically receive compatible HLS streams.
 
-Ever opened an AIOStreams video in Chrome or Firefox and gotten **no audio**, a **black screen**, **washed-out colors**, or **missing subtitles** — even though the exact same video plays fine in the Stremio or Jellyfin desktop app?
+```text
+  TV / Desktop / Phone Apps  ──▶  :3001 aio-transcoder  ──▶  Original file (Direct Play)
+  Web Browsers (Chrome, etc.) ──▶  :3001 aio-transcoder  ──▶  ffprobe + on-demand HLS
+```
 
-Web browsers can't play every kind of audio and video file on their own. **`aio-transcoder` solves that automatically in the background:**
+---
 
-- **If you're using a desktop, TV, or phone app** (like Stremio Desktop, Jellyfin Media Player, Infuse, or Kodi), it steps out of the way and lets AIOStreams play the original file directly — no extra processing, no quality loss.
-- **If you're watching in a web browser** (Chrome, Firefox, Edge, or Safari), it quietly converts only the parts your browser can't handle as you watch, so playback just works.
+## Features & what they solve
+
+| What you get | How it works under the hood |
+| :--- | :--- |
+| **Untouched native playback** | Clients like Stremio Desktop, Jellyfin Media Player, Infuse, and Kodi pass straight through to AIOStreams with zero re-encoding. |
+| **Fixes silent browser audio** | Remuxes unsupported audio (**AC3, E-AC3 / DD+, DTS, TrueHD**) to stereo **AAC** (`-c:v copy -c:a aac`) without touching video quality, with preferred-language selection. |
+| **Fixes black screens & playback failures** | Transcodes incompatible video (**HEVC / 10-bit**) on demand to H.264, supporting both `/jellyfin/Items/...` and profile-scoped `/jellyfin/<uuid>/<enc>/Items/...` URLs. |
+| **Natural colors for HDR movies** | Detects **HDR10 / HLG / Dolby Vision** (`smpte2084`, `arib-std-b67`, `dovi`) and applies `zscale` + `hable` tone-mapping to SDR (`bt709`) before hardware upload. |
+| **Lower CPU with GPU acceleration** | Auto-probes **NVIDIA NVENC**, **Intel QSV**, and **VAAPI** (`h264_nvenc`, `h264_qsv`, `h264_vaapi`), with automatic fallback to **`libx264`** if hardware encoding fails. |
+| **Smoother streaming on slower connections** | Builds a multi-variant **HLS ABR ladder** (Original + **720p** rung) with `2× maxrate` VBR buffer sizing. |
+| **Reliable text & Blu-ray subtitles** | Extracts text tracks to cached **WebVTT (`.vtt`)** (auth headers forwarded) and burns in **PGS / VOBSUB** bitmap subtitles on demand. |
+| **Instant scrubbing & fast startup** | Caches `ffprobe` metadata for **15 min** (with `MediaStreams` fallback for slow Usenet/NZB streams), coalesces seeks (`350ms`), and serves **follow-seek VOD HLS**. |
+| **Live status & built-in dashboard** | Real-time FFmpeg `-progress` speed, active jobs, probe/VTT caches, CPU/RAM, and segment cache usage at **`/transcoder/ui`**, **`/api/status`**, and **`/health`**. |
+| **Safe by default** | HMAC-signed stream tokens for optional Stremio Web mode, hashed session keys, startup orphan cache cleanup, and graceful `SIGTERM`/`SIGINT` shutdown. |
 
 ---
 
 ## Common use cases
 
-- **Watching AIOStreams on a laptop or Chromebook:** Stream directly from AIOStreams' built-in Web Player (`/watch/`) in Chrome, Firefox, Edge, or Safari — even on devices where you can't install desktop apps.
-- **Sharing your AIOStreams server with family & friends:** Give someone a browser link and they can just press play without troubleshooting silent audio tracks, black screens, or missing Blu-ray subtitles.
-- **One server for both TVs and browsers:** Your Apple TV, Shield, Kodi, Infuse, and Stremio Desktop apps still get the untouched original quality from AIOStreams, while browser sessions get automatically converted on the fly.
-- **Smoother playback on slower Wi-Fi or mobile data:** Offers a lighter 720p option alongside full quality so streams don't buffer endlessly when you're away from home.
-- **Optional Stremio Web support:** Can generate signed playback links so browser-based Stremio Web streams benefit from the same audio and video fixes.
-- **Using AIOStreams All-Local:** Already wired in and managed from the Setup Portal — set your graphics card option, preferred language, and bitrate/resolution limits right from **Catalog & playback → Playback & Jellyfin**.
+- **Watching AIOStreams in a browser:** Stream from `/watch/` or `/jellyfin/web/` on laptops, Chromebooks, or work PCs where you can't install desktop apps.
+- **Sharing links with family & friends:** Everyone can hit play in Chrome, Firefox, Edge, or Safari without troubleshooting silent surround audio or missing subtitles.
+- **One server for TVs and browsers:** Apple TV, Shield, Kodi, Infuse, and Stremio Desktop keep original Direct Play quality while browsers transcode only what they need.
+- **Remote & mobile streaming:** Automatic 720p ABR rung plus optional `TRANSCODER_MAX_BITRATE` / `TRANSCODER_MAX_HEIGHT` caps keep buffering down on slower links.
+- **Using AIOStreams All-Local:** Pre-wired on port `3001` and configurable directly from **Catalog & playback → Playback & Jellyfin** in the Setup Portal.
 
 ---
 
-## What it fixes for you
-
-| Common problem | How `aio-transcoder` helps |
-| :--- | :--- |
-| **Video plays with no sound** | Converts surround-sound audio formats that browsers don't support into normal stereo audio — without touching the video quality. |
-| **Black screen or won't start** | Converts unsupported video formats on the fly so they play smoothly in any modern browser. |
-| **HDR looks dull or washed out** | Automatically adjusts bright HDR movies so colors look natural on standard screens. |
-| **Buffering on slower connections** | Offers a lower-bandwidth 720p option alongside the original quality. |
-| **Subtitles don't show up** | Displays both regular text subtitles (cached so toggling is instant) and image-based subtitles (like Blu-ray discs). |
-| **Slow jumping/scrubbing** | Lets you jump straight to any point in a movie without waiting to convert everything before it. |
-| **Heavy CPU usage** | Uses your graphics card (NVIDIA, Intel, or AMD) automatically when available, and safely falls back to the CPU if needed. |
-| **Want to see what's happening?** | Open `/transcoder/ui` in your browser for a simple live view of active streams, speed, and cache space. |
-
----
-
-## How it works (at a glance)
-
-```text
-  TV / Desktop / Phone Apps  ──▶  Plays the original file straight from AIOStreams
-  Web Browsers (Chrome, etc.) ──▶  Automatically converts only what the browser needs
-```
-
----
-
-## Quick Start (Docker)
-
-If you use **AIOStreams All-Local**, this is already wired in on port **`3001`**. To run it standalone with Docker Compose:
+## Quick Start (Docker Compose)
 
 ```yaml
 services:
@@ -78,17 +66,12 @@ services:
 
 ---
 
-<details>
-<summary><strong>Technical details &amp; configuration (for power users)</strong></summary>
-
-### Endpoints
+## Endpoints & Environment Variables
 
 | Endpoint | Purpose |
 | :--- | :--- |
-| `/health`, `/api/status` | JSON health status, version, detected GPU encoders, `probeCacheSize`, `vttCacheSize`, and `activeJobs` |
-| `/transcoder/ui` | Auto-refreshing browser telemetry dashboard for active FFmpeg jobs and cache stats |
-
-### Environment Variables
+| `/health`, `/api/status` | JSON health status, version, detected encoder, `probeCacheSize`, `vttCacheSize`, and `activeJobs` |
+| `/transcoder/ui` | Auto-refreshing browser dashboard for active FFmpeg jobs and cache stats |
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
@@ -102,14 +85,5 @@ services:
 | `TRANSCODER_CACHE_MB` | `1536` | Sliding HLS segment cache ceiling in MiB |
 | `TRANSCODER_CACHE_DIR` | *(system temp)* | Directory for cached HLS segments |
 | `TRANSCODER_IDLE_SECONDS` | `60` | Idle timeout before stopping an FFmpeg job |
-| `TRANSCODER_STREMIO_WEB` | *(auto)* | Optional Stremio Web integration toggle/URL |
+| `TRANSCODER_STREMIO_WEB` | *(auto)* | Optional Stremio Web signed-link mode |
 | `TRANSCODER_SECRET` / `SECRET_KEY` | *(auto)* | Signing secret for HMAC-signed stream tokens |
-
-### Under the hood
-- Audio-only remux (`-c:v copy -c:a aac`) for AC3 / E-AC3 / DTS / TrueHD
-- Multi-GPU probing (`h264_nvenc`, `h264_qsv`, `h264_vaapi`) with automatic `libx264` fallback
-- `zscale`/`tonemap=hable` HDR → SDR tone-mapping applied before hardware upload
-- 720p ABR HLS ladder, PGS/VOBSUB bitmap burn-in, cached WebVTT (`.vtt`) extraction with auth forwarding
-- `15m` `ffprobe` cache, `350ms` seek coalescing, `2× maxrate` VBR buffer sizing, hashed session keys, startup orphan cache cleanup, and graceful `SIGTERM`/`SIGINT` shutdown
-
-</details>

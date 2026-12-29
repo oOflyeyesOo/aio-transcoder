@@ -177,14 +177,14 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
-    assert.equal(body.version, '1.5.0');
+    assert.equal(body.version, '1.6.0');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
     assert.equal(typeof body.vttCacheSize, 'number');
 
     const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
     assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).version, '1.5.0');
+    assert.equal((await statusRes.json()).version, '1.6.0');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);
@@ -335,4 +335,77 @@ test('v1.5.0 adds hvc1 tag for copied HEVC, height-aware ABR 720p rung, and tran
     buildTranscodeReason({ videoCodec: 'hevc', audioCodec: 'dts', transcodeVideo: false, transcodeAudio: true, audioTarget: 'ac3', audioChannels: 6 }),
     'dts → ac3 5.1'
   );
+});
+
+test('v1.6.0 forwards auth headers to ffmpeg, isolates multi-source rewrites, and detects DOVI HDR metadata', () => {
+  const withHeaders = buildFfmpegArgs({
+    inputUrl: 'http://aiostreams:3000/jellyfin/Videos/x/stream',
+    authHeaderLines: 'X-Emby-Token: secret123',
+    transcodeVideo: false,
+    transcodeAudio: true,
+    outputDir: '/tmp/tc/auth1',
+  });
+  const hIdx = withHeaders.indexOf('-headers');
+  assert.ok(hIdx >= 0 && withHeaders[hIdx + 1] === 'X-Emby-Token: secret123\r\n');
+  assert.ok(hIdx < withHeaders.indexOf('-i'));
+
+  const localNoHeaders = buildFfmpegArgs({
+    inputUrl: '/tmp/local.mkv',
+    authHeaderLines: 'X-Emby-Token: secret123',
+    transcodeVideo: false,
+    transcodeAudio: true,
+    outputDir: '/tmp/tc/auth2',
+  });
+  assert.equal(localNoHeaders.includes('-headers'), false);
+
+  const dovi = analyzePlaybackInfoMediaStreams({
+    RunTimeTicks: 18000000000,
+    MediaStreams: [
+      { Type: 'Video', Index: 0, Codec: 'hevc', VideoRangeType: 'DOVI' },
+      { Type: 'Audio', Index: 1, Codec: 'eac3', Language: 'eng', IsDefault: true },
+    ],
+  });
+  assert.equal(dovi.hdr, true);
+  assert.equal(dovi.transcodeVideo, true);
+  assert.equal(dovi.transcodeAudio, true);
+
+  const multiPayload = {
+    MediaSources: [
+      {
+        Id: 'ms_hdr',
+        SupportsDirectPlay: true,
+        SupportsTranscoding: false,
+        RunTimeTicks: 36000000000,
+        MediaStreams: [
+          { Type: 'Video', Index: 0, Codec: 'hevc', VideoRange: 'HDR' },
+          { Type: 'Audio', Index: 1, Codec: 'eac3', Language: 'eng' },
+        ],
+      },
+      {
+        Id: 'ms_sdr',
+        SupportsDirectPlay: true,
+        SupportsTranscoding: false,
+        RunTimeTicks: 12000000000,
+        MediaStreams: [
+          { Type: 'Video', Index: 0, Codec: 'h264', VideoRange: 'SDR' },
+          { Type: 'Audio', Index: 1, Codec: 'aac', Language: 'eng' },
+        ],
+      },
+    ],
+  };
+  const multiRewritten = rewritePlaybackInfoForBrowser(multiPayload, {
+    itemId: 'ep9',
+    transcodeVideo: true,
+    transcodeAudio: true,
+    videoCodec: 'hevc',
+    sourceAudioCodec: 'eac3',
+    durationSeconds: 3600,
+    hdr: true,
+    targetMsId: 'ms_hdr',
+    policyOpts: { allowHevc: false, allow10Bit: false, audioTarget: 'aac', audioChannels: 2 },
+  });
+  assert.equal(multiRewritten.MediaSources[0].SupportsTranscoding, true);
+  assert.ok(multiRewritten.MediaSources[0].TranscodingUrl.includes('hdr=1'));
+  assert.equal(multiRewritten.MediaSources[1].SupportsDirectPlay, true);
+  assert.equal(multiRewritten.MediaSources[1].SupportsTranscoding, false);
 });

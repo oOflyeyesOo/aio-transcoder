@@ -29,7 +29,7 @@ const {
   verifyStreamToken,
 } = require('./codec_policy');
 
-const SERVICE_VERSION = '1.5.0';
+const SERVICE_VERSION = '1.6.0';
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');
 const UPSTREAM_IS_HTTPS = UPSTREAM_URL.protocol === 'https:';
@@ -38,6 +38,7 @@ const UPSTREAM_AGENT = new UPSTREAM_TRANSPORT.Agent({ keepAlive: true, maxSocket
 const CACHE_ROOT = process.env.TRANSCODER_CACHE_DIR || path.join(os.tmpdir(), 'transcode-cache');
 const MAX_JOBS = Math.max(1, Number(process.env.TRANSCODER_MAX_JOBS || 2));
 const IDLE_MS = Math.max(15000, Number(process.env.TRANSCODER_IDLE_SECONDS || 60) * 1000);
+const SEG_TIMEOUT_MS = Math.min(120000, Math.max(5000, Number(process.env.TRANSCODER_SEG_TIMEOUT_MS || 30000)));
 const CACHE_CAP_BYTES = Math.max(256, Number(process.env.TRANSCODER_CACHE_MB || 1536)) * 1024 * 1024;
 const PREFERRED_LANGS = normalizeLangList(process.env.TRANSCODER_PREFERRED_LANG || 'eng,en');
 const MAX_BITRATE = process.env.TRANSCODER_MAX_BITRATE || '';
@@ -298,12 +299,12 @@ function probeUpstreamStream(streamUrl, authHeaders = {}, policyOpts = {}, cache
       '-print_format', 'json',
       '-show_format',
       '-show_streams',
-      '-analyzeduration', '4000000',
-      '-probesize', '4000000',
+      '-analyzeduration', '1500000',
+      '-probesize', '1500000',
     ];
     if (headerLines) args.push('-headers', `${headerLines}\r\n`);
     args.push(streamUrl);
-    execFile('ffprobe', args, { timeout: 15000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+    execFile('ffprobe', args, { timeout: 5000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err || !stdout) {
         console.warn(`[transcoder] ffprobe failed for ${streamUrl}: ${err ? err.message : 'empty output'}`);
         return resolve(null);
@@ -323,12 +324,13 @@ function probeUpstreamStream(streamUrl, authHeaders = {}, policyOpts = {}, cache
   return promise;
 }
 
-function waitForFile(filePath, timeoutMs = 15000) {
+function waitForFile(filePath, timeoutMs = SEG_TIMEOUT_MS, isAborted = null) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve) => {
     const check = () => {
       fs.stat(filePath, (err, st) => {
         if (!err && st && st.size > 0) return resolve(true);
+        if (typeof isAborted === 'function' && isAborted()) return resolve(false);
         if (Date.now() >= deadline) return resolve(false);
         setTimeout(check, 50);
       });
@@ -343,6 +345,7 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
   const encoderMode = forceCpu ? 'libx264' : session.encoderMode;
   const args = buildFfmpegArgs({
     inputUrl: session.inputUrl,
+    authHeaderLines: session.authHeaderLines || '',
     startSeconds,
     startNumber: startSegment,
     audioStreamIndex: session.audioIndex,
@@ -377,17 +380,21 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
       session.fellBackToCpu = true;
       session.encoderMode = 'libx264';
       spawnFfmpegForSession(session, startSegment, true);
+      return;
     }
+    session.fatalExit = Boolean(code && code !== 0 && !fs.existsSync(segFile));
   });
   session.proc = proc;
   session.startSegment = startSegment;
   session.lastSpawnMs = Date.now();
   session.exited = false;
+  session.fatalExit = false;
 }
 
 function ensureTranscodeSession({
   key,
   inputUrl,
+  authHeaders = {},
   transcodeVideo,
   transcodeAudio,
   videoCodec = '',
@@ -401,9 +408,11 @@ function ensureTranscodeSession({
   maxHeight = 0,
   requestedSegment = 0,
 }) {
+  const authHeaderLines = formatAuthHeadersForFfmpeg(authHeaders);
   let session = sessions.get(key);
   if (session) {
     session.lastAccess = Date.now();
+    if (authHeaderLines) session.authHeaderLines = authHeaderLines;
     const segFile = path.join(session.dir, `seg_${String(requestedSegment).padStart(5, '0')}.ts`);
     if (!fs.existsSync(segFile)) {
       const ahead = requestedSegment - session.startSegment;
@@ -448,8 +457,10 @@ function ensureTranscodeSession({
     fellBackToCpu: false,
     progress: {},
     inputUrl,
+    authHeaderLines,
     startSegment: requestedSegment,
     exited: false,
+    fatalExit: false,
   };
   sessions.set(key, session);
   spawnFfmpegForSession(session, requestedSegment);
@@ -500,6 +511,8 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
 
   const rawReqAudio = parsedUrl.searchParams.get('AudioStreamIndex') ?? bodyJson?.AudioStreamIndex;
   const rawReqSub = parsedUrl.searchParams.get('SubtitleStreamIndex') ?? bodyJson?.SubtitleStreamIndex;
+  const rawReqMsId = parsedUrl.searchParams.get('MediaSourceId') ?? bodyJson?.MediaSourceId;
+  const requestedMsId = rawReqMsId ? sanitizeId(String(rawReqMsId)) : null;
   const requestedAudioIndex = rawReqAudio !== null && rawReqAudio !== undefined && /^\d+$/.test(String(rawReqAudio)) ? Number(rawReqAudio) : null;
   const requestedSubtitleIndex = rawReqSub !== null && rawReqSub !== undefined && /^\d+$/.test(String(rawReqSub)) ? Number(rawReqSub) : null;
 
@@ -540,7 +553,8 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
         return;
       }
 
-      const firstMs = Array.isArray(payload?.MediaSources) ? payload.MediaSources[0] : null;
+      const msList = Array.isArray(payload?.MediaSources) ? payload.MediaSources : [];
+      const firstMs = (requestedMsId && msList.find((m) => sanitizeId(String(m?.Id || '')) === requestedMsId)) || msList[0] || null;
       const msId = sanitizeId(String(firstMs?.Id || itemId));
       if (!firstMs || !msId) {
         res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
@@ -553,21 +567,38 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
       const probeUrl = `${UPSTREAM_URL.origin}${cleanPrefix}/Videos/${encodeURIComponent(itemId)}/stream?MediaSourceId=${encodeURIComponent(msId)}&Static=true${keyQs}`;
       const policyKey = `${policy.source}_${policy.allowHevc ? 1 : 0}_${policy.audioTarget}_${policy.maxHeight || 0}`;
       const cacheKey = `${cleanPrefix}:${itemId}:${msId}:${policyKey}`;
-      let analysis = await probeUpstreamStream(probeUrl, req.headers, policy, cacheKey);
-      let analysisSource = 'ffprobe';
+      const t0 = Date.now();
+      const shortUa = String(ua || '').replace(/\s+/g, ' ').slice(0, 60);
+      const shortMs = msId.slice(0, 16);
+
+      // Fast path: reuse cache or AIOStreams MediaStreams metadata before spawning ffprobe.
+      let analysis = getCachedProbe(cacheKey);
+      let analysisSource = analysis ? 'cache' : '';
       if (!analysis) {
-        analysis = analyzePlaybackInfoMediaStreams(firstMs, { preferredLangs: PREFERRED_LANGS, ...policy });
-        analysisSource = 'mediaStreams';
+        const fromMeta = analyzePlaybackInfoMediaStreams(firstMs, { preferredLangs: PREFERRED_LANGS, ...policy });
+        if (fromMeta && fromMeta.videoCodec && fromMeta.audioCodec) {
+          analysis = fromMeta;
+          analysisSource = 'mediaStreams';
+          setCachedProbe(cacheKey, analysis);
+        } else {
+          analysis = await probeUpstreamStream(probeUrl, req.headers, policy, cacheKey);
+          analysisSource = analysis ? 'ffprobe' : 'none';
+          if (!analysis && fromMeta) {
+            analysis = fromMeta;
+            analysisSource = 'mediaStreams-partial';
+          }
+        }
       }
+      const elapsedMs = Date.now() - t0;
 
       if (!analysis || (!analysis.transcodeVideo && !analysis.transcodeAudio)) {
-        console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} prefix=${cleanPrefix} policy=${policy.source} source=${analysis ? analysisSource : 'none'} video=${analysis?.videoCodec || '?'} audio=${analysis?.audioCodec || '?'}`);
+        console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} ms=${shortMs} prefix=${cleanPrefix} policy=${policy.source} source=${analysisSource} t=${elapsedMs}ms video=${analysis?.videoCodec || '?'} audio=${analysis?.audioCodec || '?'} ua="${shortUa}"`);
         res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
         res.end(raw);
         return;
       }
 
-      console.log(`[transcoder] PlaybackInfo rewrite item=${itemId} prefix=${cleanPrefix} policy=${policy.source} source=${analysisSource} v=${analysis.videoCodec || '?'}(${analysis.transcodeVideo ? 'tx' : 'copy'}) a=${analysis.audioCodec || '?'}(${analysis.transcodeAudio ? policy.audioTarget : 'copy'}) hdr=${analysis.hdr}`);
+      console.log(`[transcoder] PlaybackInfo rewrite item=${itemId} ms=${shortMs} prefix=${cleanPrefix} policy=${policy.source} source=${analysisSource} t=${elapsedMs}ms v=${analysis.videoCodec || '?'}(${analysis.transcodeVideo ? 'tx' : 'copy'}) a=${analysis.audioCodec || '?'}(${analysis.transcodeAudio ? policy.audioTarget : 'copy'}) hdr=${analysis.hdr} ua="${shortUa}"`);
       const rewritten = rewritePlaybackInfoForBrowser(payload, {
         itemId,
         routePrefix: cleanPrefix,
@@ -587,6 +618,9 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
         hdr: analysis.hdr,
         subtitles: analysis.subtitles,
         apiKey,
+        targetMsId: msId,
+        policyOpts: policy,
+        preferredLangs: PREFERRED_LANGS,
       });
       const out = Buffer.from(JSON.stringify(rewritten), 'utf8');
       const headers = { ...upstreamRes.headers };
@@ -714,6 +748,7 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
     const session = ensureTranscodeSession({
       key: sessionKey,
       inputUrl,
+      authHeaders: req.headers,
       transcodeVideo,
       transcodeAudio,
       videoCodec,
@@ -728,10 +763,10 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
       requestedSegment: 0,
     });
     const playlistPath = path.join(session.dir, 'index.m3u8');
-    const ready = await waitForFile(playlistPath, 15000);
+    const ready = await waitForFile(playlistPath, SEG_TIMEOUT_MS, () => Boolean(session.fatalExit));
     if (!ready) {
-      res.writeHead(504);
-      return res.end('Transcode startup timed out');
+      res.writeHead(session.fatalExit ? 502 : 504);
+      return res.end(session.fatalExit ? 'Transcode process exited before playlist was created' : 'Transcode startup timed out');
     }
     res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
     return res.end(fs.readFileSync(playlistPath, 'utf8'));
@@ -743,6 +778,7 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
     const session = ensureTranscodeSession({
       key: sessionKey,
       inputUrl,
+      authHeaders: req.headers,
       transcodeVideo,
       transcodeAudio,
       videoCodec,
@@ -757,10 +793,10 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
       requestedSegment: segNum,
     });
     const segPath = path.join(session.dir, tail);
-    const ready = await waitForFile(segPath, 15000);
+    const ready = await waitForFile(segPath, SEG_TIMEOUT_MS, () => Boolean(session.fatalExit));
     if (!ready) {
-      res.writeHead(404);
-      return res.end('Segment not found');
+      res.writeHead(session.fatalExit ? 502 : 504);
+      return res.end(session.fatalExit ? 'Transcode exited before creating segment' : 'Transcode segment timed out');
     }
     res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
     return fs.createReadStream(segPath).pipe(res);
@@ -791,10 +827,10 @@ function handleSignedTranscode(req, res, parsedUrl, tail) {
   });
   if (tail === 'stream.m3u8') {
     const playlistPath = path.join(session.dir, 'index.m3u8');
-    return waitForFile(playlistPath, 15000).then((ok) => {
+    return waitForFile(playlistPath, SEG_TIMEOUT_MS, () => Boolean(session.fatalExit)).then((ok) => {
       if (!ok) {
-        res.writeHead(504);
-        return res.end('Transcode startup timed out');
+        res.writeHead(session.fatalExit ? 502 : 504);
+        return res.end(session.fatalExit ? 'Transcode process exited before playlist was created' : 'Transcode startup timed out');
       }
       const raw = fs.readFileSync(playlistPath, 'utf8').replace(/(seg_\d{5}\.ts)/g, `$1?token=${encodeURIComponent(token)}`);
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
@@ -803,10 +839,10 @@ function handleSignedTranscode(req, res, parsedUrl, tail) {
   }
   if (/^seg_\d{5}\.ts$/.test(tail)) {
     const segPath = path.join(session.dir, tail);
-    return waitForFile(segPath, 15000).then((ok) => {
+    return waitForFile(segPath, SEG_TIMEOUT_MS, () => Boolean(session.fatalExit)).then((ok) => {
       if (!ok) {
-        res.writeHead(404);
-        return res.end('Segment not found');
+        res.writeHead(session.fatalExit ? 502 : 504);
+        return res.end(session.fatalExit ? 'Transcode exited before creating segment' : 'Transcode segment timed out');
       }
       res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
       return fs.createReadStream(segPath).pipe(res);

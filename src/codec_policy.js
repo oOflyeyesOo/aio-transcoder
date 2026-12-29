@@ -213,9 +213,9 @@ function analyzePlaybackInfoMediaStreams(mediaSource, policyOpts = {}) {
       codec_type: 'video',
       codec_name: videoRaw.Codec || '',
       profile: videoRaw.Profile || '',
-      pix_fmt: videoRaw.PixelFormat || (String(videoRaw.VideoRange || '').toUpperCase().includes('HDR') ? 'yuv420p10le' : ''),
+      pix_fmt: videoRaw.PixelFormat || (/(hdr|dovi|dolby|\bdv\b)/i.test(String(videoRaw.VideoRangeType || videoRaw.VideoRange || '')) ? 'yuv420p10le' : ''),
       height: Number(videoRaw.Height || 0) || 0,
-      color_transfer: String(videoRaw.VideoRangeType || videoRaw.VideoRange || '').toUpperCase().includes('HDR') ? 'smpte2084' : '',
+      color_transfer: /(hdr|dovi|dolby|\bdv\b)/i.test(String(videoRaw.VideoRangeType || videoRaw.VideoRange || '')) ? 'smpte2084' : '',
     });
   }
   for (const a of audioRaws) {
@@ -386,6 +386,7 @@ function buildVodPlaylist(durationSeconds, querySuffix = '', segDuration = SEGME
 
 function buildFfmpegArgs({
   inputUrl,
+  authHeaderLines = '',
   startSeconds = 0,
   startNumber = 0,
   audioStreamIndex = null,
@@ -411,6 +412,9 @@ function buildFfmpegArgs({
     args.push('-ss', String(Math.floor(startSeconds)));
   }
   if (/^https?:\/\//i.test(String(inputUrl || ''))) {
+    if (authHeaderLines) {
+      args.push('-headers', `${authHeaderLines}\r\n`);
+    }
     args.push(
       '-reconnect', '1',
       '-reconnect_streamed', '1',
@@ -513,45 +517,47 @@ function rewritePlaybackInfoForBrowser(
     hdr = false,
     subtitles = [],
     apiKey = '',
+    targetMsId = '',
+    policyOpts = null,
+    preferredLangs = ['eng', 'en'],
   }
 ) {
   if (!payload || !Array.isArray(payload.MediaSources) || !payload.MediaSources.length) {
     return payload;
   }
   const prefix = String(routePrefix || '/jellyfin').replace(/\/+$/, '');
-  const burnSub = Number.isInteger(requestedSubtitleIndex)
-    ? subtitles.find((s) => s.index === requestedSubtitleIndex && s.isBitmap)
-    : null;
-  const effectiveTranscodeVideo = Boolean(transcodeVideo || burnSub);
-  if (!effectiveTranscodeVideo && !transcodeAudio) {
-    return payload;
-  }
-  const effectiveAudioIndex = Number.isInteger(requestedAudioIndex) ? requestedAudioIndex : audioIndex;
   const cloned = JSON.parse(JSON.stringify(payload));
   const keyParam = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : '';
-  const durParam = durationSeconds > 0 ? `&dur=${encodeURIComponent(durationSeconds.toFixed(3))}` : '';
-  const audParam = Number.isInteger(effectiveAudioIndex) ? `&aidx=${effectiveAudioIndex}` : '';
-  const subParam = burnSub ? `&sidx=${burnSub.index}` : '';
-  const acodecParam = (transcodeAudio && audioCodec && audioCodec !== 'aac') ? `&acodec=${encodeURIComponent(audioCodec)}&ach=${Number(audioChannels) || 2}` : '';
-  const vcodecNorm = normalizeCodecAlias(videoCodec);
-  const vcodecParam = vcodecNorm ? `&vcodec=${encodeURIComponent(vcodecNorm)}` : '';
-  const srcAcodecNorm = normalizeCodecAlias(sourceAudioCodec);
-  const sacodecParam = srcAcodecNorm ? `&sacodec=${encodeURIComponent(srcAcodecNorm)}` : '';
-  const vhParam = Number(videoHeight) > 0 ? `&vh=${Math.floor(Number(videoHeight))}` : '';
-  const maxhParam = maxHeight > 0 ? `&maxh=${Math.floor(maxHeight)}` : '';
-  const maxbrParam = maxBitrate ? `&maxbr=${encodeURIComponent(maxBitrate)}` : '';
-  const hdrParam = hdr ? '&hdr=1' : '';
-  for (const ms of cloned.MediaSources) {
+  const applyRewrite = (ms, info) => {
     const msId = sanitizeId(String(ms.Id || itemId)) || itemId;
+    const msSubs = Array.isArray(info.subtitles) ? info.subtitles : [];
+    const burnSub = Number.isInteger(requestedSubtitleIndex)
+      ? msSubs.find((s) => s.index === requestedSubtitleIndex && s.isBitmap)
+      : null;
+    const effectiveTranscodeVideo = Boolean(info.transcodeVideo || burnSub);
+    if (!effectiveTranscodeVideo && !info.transcodeAudio) return;
+    const effectiveAudioIndex = Number.isInteger(requestedAudioIndex) ? requestedAudioIndex : info.audioIndex;
+    const durParam = info.durationSeconds > 0 ? `&dur=${encodeURIComponent(info.durationSeconds.toFixed(3))}` : '';
+    const audParam = Number.isInteger(effectiveAudioIndex) ? `&aidx=${effectiveAudioIndex}` : '';
+    const subParam = burnSub ? `&sidx=${burnSub.index}` : '';
+    const acodecParam = (info.transcodeAudio && audioCodec && audioCodec !== 'aac') ? `&acodec=${encodeURIComponent(audioCodec)}&ach=${Number(audioChannels) || 2}` : '';
+    const vcodecNorm = normalizeCodecAlias(info.videoCodec);
+    const vcodecParam = vcodecNorm ? `&vcodec=${encodeURIComponent(vcodecNorm)}` : '';
+    const srcAcodecNorm = normalizeCodecAlias(info.sourceAudioCodec);
+    const sacodecParam = srcAcodecNorm ? `&sacodec=${encodeURIComponent(srcAcodecNorm)}` : '';
+    const vhParam = Number(info.videoHeight) > 0 ? `&vh=${Math.floor(Number(info.videoHeight))}` : '';
+    const maxhParam = maxHeight > 0 ? `&maxh=${Math.floor(maxHeight)}` : '';
+    const maxbrParam = maxBitrate ? `&maxbr=${encodeURIComponent(maxBitrate)}` : '';
+    const hdrParam = info.hdr ? '&hdr=1' : '';
     ms.SupportsDirectPlay = false;
     ms.SupportsDirectStream = false;
     ms.SupportsTranscoding = true;
     ms.TranscodingSubProtocol = 'hls';
     ms.TranscodingContainer = 'ts';
-    ms.TranscodingUrl = `${prefix}/Videos/${encodeURIComponent(itemId)}/transcode/master.m3u8?MediaSourceId=${encodeURIComponent(msId)}&v=${effectiveTranscodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durParam}${audParam}${subParam}${acodecParam}${vcodecParam}${sacodecParam}${vhParam}${maxhParam}${maxbrParam}${hdrParam}${keyParam}`;
-    if (Array.isArray(subtitles) && subtitles.length) {
+    ms.TranscodingUrl = `${prefix}/Videos/${encodeURIComponent(itemId)}/transcode/master.m3u8?MediaSourceId=${encodeURIComponent(msId)}&v=${effectiveTranscodeVideo ? 1 : 0}&a=${info.transcodeAudio ? 1 : 0}${durParam}${audParam}${subParam}${acodecParam}${vcodecParam}${sacodecParam}${vhParam}${maxhParam}${maxbrParam}${hdrParam}${keyParam}`;
+    if (msSubs.length) {
       const existing = Array.isArray(ms.MediaStreams) ? ms.MediaStreams.filter((s) => s.Type !== 'Subtitle') : [];
-      for (const sub of subtitles) {
+      for (const sub of msSubs) {
         if (sub.isBitmap) {
           existing.push({
             Type: 'Subtitle',
@@ -580,6 +586,40 @@ function rewritePlaybackInfoForBrowser(
         }
       }
       ms.MediaStreams = existing;
+    }
+  };
+
+  const primaryInfo = {
+    transcodeVideo,
+    transcodeAudio,
+    videoCodec,
+    sourceAudioCodec,
+    videoHeight,
+    durationSeconds,
+    audioIndex,
+    hdr,
+    subtitles,
+  };
+  const multiSource = cloned.MediaSources.length > 1 && Boolean(targetMsId);
+  for (const ms of cloned.MediaSources) {
+    const msId = sanitizeId(String(ms.Id || itemId)) || itemId;
+    if (!multiSource || msId === targetMsId) {
+      applyRewrite(ms, primaryInfo);
+    } else if (policyOpts) {
+      const own = analyzePlaybackInfoMediaStreams(ms, { preferredLangs, ...policyOpts });
+      if (own && (own.transcodeVideo || own.transcodeAudio)) {
+        applyRewrite(ms, {
+          transcodeVideo: own.transcodeVideo,
+          transcodeAudio: own.transcodeAudio,
+          videoCodec: own.videoCodec || '',
+          sourceAudioCodec: own.audioCodec || '',
+          videoHeight: own.videoHeight || 0,
+          durationSeconds: own.durationSeconds,
+          audioIndex: own.audioIndex,
+          hdr: own.hdr,
+          subtitles: own.subtitles,
+        });
+      }
     }
   }
   return cloned;

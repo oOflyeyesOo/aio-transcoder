@@ -10,6 +10,147 @@ const NATIVE_CLIENT_RE = /(jellyfin|infuse|kodi|mpv|vlc|stremio|okhttp|lavf|dalv
 const BROWSER_UA_RE = /(mozilla\/.*(chrome|firefox|safari|edg|opr))/i;
 const SEGMENT_DURATION = 4;
 
+const DEVICE_PRESETS = {
+  browser: {
+    name: 'browser',
+    passthrough: false,
+    allowHevc: false,
+    allow10Bit: false,
+    allowedVideo: BROWSER_SAFE_VIDEO,
+    allowedAudio: BROWSER_SAFE_AUDIO,
+    audioTarget: 'aac',
+    audioChannels: 2,
+    maxHeight: 0,
+  },
+  'tv-ac3': {
+    name: 'tv-ac3',
+    passthrough: false,
+    allowHevc: true,
+    allow10Bit: true,
+    allowedVideo: new Set(['h264', 'hevc', 'h265', 'vp9', 'av1']),
+    allowedAudio: new Set(['aac', 'mp3', 'ac3', 'eac3', 'opus', 'flac']),
+    audioTarget: 'ac3',
+    audioChannels: 6,
+    maxHeight: 0,
+  },
+  'tv-safe': {
+    name: 'tv-safe',
+    passthrough: false,
+    allowHevc: false,
+    allow10Bit: false,
+    allowedVideo: new Set(['h264']),
+    allowedAudio: new Set(['aac', 'mp3', 'ac3']),
+    audioTarget: 'aac',
+    audioChannels: 2,
+    maxHeight: 1080,
+  },
+  direct: {
+    name: 'direct',
+    passthrough: true,
+  },
+};
+
+function normalizeCodecAlias(codec) {
+  const c = String(codec || '').trim().toLowerCase();
+  if (c === 'h265') return 'hevc';
+  if (c === 'h.264' || c === 'avc' || c === 'avc1') return 'h264';
+  if (c === 'dd' || c === 'dolby' || c === 'a52') return 'ac3';
+  if (c === 'dd+' || c === 'ddp' || c === 'ec-3') return 'eac3';
+  if (c === 'dca' || c === 'dts-hd' || c === 'dtshd') return 'dts';
+  return c;
+}
+
+function parseDeviceProfileRules(raw) {
+  const rules = [];
+  for (const part of String(raw || '').split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed || !trimmed.includes(':')) continue;
+    const idx = trimmed.lastIndexOf(':');
+    const match = trimmed.slice(0, idx).trim().toLowerCase();
+    const preset = trimmed.slice(idx + 1).trim().toLowerCase();
+    if (match && DEVICE_PRESETS[preset]) {
+      rules.push({ match, preset });
+    }
+  }
+  return rules;
+}
+
+function evaluateDeviceProfile(deviceProfile, ua, { deviceRules = [], routePrefix = '', deviceHint = '' } = {}) {
+  const haystack = `${ua || ''} ${routePrefix || ''} ${deviceHint || ''}`.toLowerCase();
+  for (const rule of deviceRules) {
+    if (rule && rule.match && haystack.includes(rule.match)) {
+      const p = DEVICE_PRESETS[rule.preset];
+      if (p) return { ...p, source: `rule:${rule.match}->${rule.preset}` };
+    }
+  }
+
+  if (isBrowserUserAgent(ua)) {
+    const allowHevc = browserSupportsHevc(deviceProfile, ua);
+    return {
+      ...DEVICE_PRESETS.browser,
+      allowHevc,
+      source: 'browser',
+    };
+  }
+
+  const dpList = Array.isArray(deviceProfile?.DirectPlayProfiles) ? deviceProfile.DirectPlayProfiles : [];
+  if (!dpList.length) {
+    return { passthrough: true, source: 'native-no-profile' };
+  }
+
+  const allowedVideo = new Set();
+  const allowedAudio = new Set();
+  let hasVideoProfile = false;
+  let hasAudioProfile = false;
+  let wildcardVideo = false;
+  let wildcardAudio = false;
+
+  for (const p of dpList) {
+    const vRaw = String(p?.VideoCodec || '').trim();
+    const aRaw = String(p?.AudioCodec || '').trim();
+    if (vRaw) {
+      hasVideoProfile = true;
+      for (const tok of vRaw.split(',')) {
+        const c = normalizeCodecAlias(tok);
+        if (!c || c === '*') wildcardVideo = true;
+        else allowedVideo.add(c);
+      }
+    }
+    if (aRaw) {
+      hasAudioProfile = true;
+      for (const tok of aRaw.split(',')) {
+        const c = normalizeCodecAlias(tok);
+        if (!c || c === '*') wildcardAudio = true;
+        else allowedAudio.add(c);
+      }
+    }
+  }
+
+  if ((!hasVideoProfile || wildcardVideo) && (!hasAudioProfile || wildcardAudio)) {
+    return { passthrough: true, source: 'deviceProfile-open' };
+  }
+
+  const allowHevc = wildcardVideo || !hasVideoProfile || allowedVideo.has('hevc');
+  const audioTarget = (!wildcardAudio && hasAudioProfile && allowedAudio.has('ac3')) ? 'ac3' : 'aac';
+  const audioChannels = audioTarget === 'ac3' ? 6 : 2;
+  const maxBitrateBps = Number(deviceProfile?.MaxStreamingBitrate || 0) || 0;
+  const maxBitrate = maxBitrateBps > 0 && maxBitrateBps < 100000000 ? `${Math.max(1, Math.round(maxBitrateBps / 1000000))}M` : '';
+
+  return {
+    name: 'deviceProfile',
+    passthrough: false,
+    allowHevc,
+    allow10Bit: allowHevc,
+    allowedVideo: (hasVideoProfile && !wildcardVideo) ? allowedVideo : null,
+    allowedAudio: (hasAudioProfile && !wildcardAudio) ? allowedAudio : null,
+    audioTarget,
+    audioChannels,
+    maxHeight: 0,
+    maxBitrate,
+    source: 'deviceProfile',
+  };
+}
+
 function isBrowserUserAgent(ua) {
   if (!ua || typeof ua !== 'string') return false;
   if (NATIVE_CLIENT_RE.test(ua)) return false;
@@ -34,23 +175,30 @@ function isHdrStream(videoStream) {
   return sideData.some((d) => String(d?.side_data_type || '').toLowerCase().includes('dovi'));
 }
 
-function needsAudioTranscode(audioStream) {
+function needsAudioTranscode(audioStream, { allowedAudio = null } = {}) {
   if (!audioStream || !audioStream.codec_name) return false;
-  const codec = String(audioStream.codec_name).toLowerCase();
+  const codec = normalizeCodecAlias(audioStream.codec_name);
+  if (allowedAudio instanceof Set) return !allowedAudio.has(codec);
   return !BROWSER_SAFE_AUDIO.has(codec);
 }
 
-function needsVideoTranscode(videoStream, { allowHevc = false } = {}) {
+function needsVideoTranscode(videoStream, { allowHevc = false, allow10Bit = false, allowedVideo = null, maxHeight = 0 } = {}) {
   if (!videoStream || !videoStream.codec_name) return false;
-  const codec = String(videoStream.codec_name).toLowerCase();
-  if ((codec === 'hevc' || codec === 'h265') && allowHevc) {
+  const codec = normalizeCodecAlias(videoStream.codec_name);
+  if (maxHeight > 0 && Number(videoStream.height || 0) > maxHeight) return true;
+  if (allowedVideo instanceof Set) {
+    if (!allowedVideo.has(codec)) return true;
+  } else if (codec === 'hevc' && allowHevc) {
     return false;
+  } else if (!BROWSER_SAFE_VIDEO.has(codec)) {
+    return true;
   }
-  if (!BROWSER_SAFE_VIDEO.has(codec)) return true;
-  const pixFmt = String(videoStream.pix_fmt || '').toLowerCase();
-  if (pixFmt.includes('10') || pixFmt.includes('12')) return true;
-  const profile = String(videoStream.profile || '').toLowerCase();
-  if (profile.includes('10')) return true;
+  if (!allow10Bit) {
+    const pixFmt = String(videoStream.pix_fmt || '').toLowerCase();
+    if (pixFmt.includes('10') || pixFmt.includes('12')) return true;
+    const profile = String(videoStream.profile || '').toLowerCase();
+    if (profile.includes('10')) return true;
+  }
   return false;
 }
 
@@ -61,14 +209,14 @@ function normalizeLangList(raw) {
     .filter(Boolean);
 }
 
-function selectBestAudioStream(audioStreams, preferredLangs = ['eng', 'en']) {
+function selectBestAudioStream(audioStreams, preferredLangs = ['eng', 'en'], { allowedAudio = null } = {}) {
   if (!Array.isArray(audioStreams) || !audioStreams.length) return null;
   const langs = Array.isArray(preferredLangs) ? preferredLangs : normalizeLangList(preferredLangs);
   const matchesLang = (s) => {
     const lang = String(s?.tags?.language || '').trim().toLowerCase();
     return Boolean(lang && langs.some((p) => lang === p || lang.startsWith(p)));
   };
-  const isSafe = (s) => !needsAudioTranscode(s);
+  const isSafe = (s) => !needsAudioTranscode(s, { allowedAudio });
 
   return (
     audioStreams.find((s) => matchesLang(s) && isSafe(s)) ||
@@ -101,7 +249,7 @@ function extractSubtitleStreams(streams) {
   return out;
 }
 
-function analyzePlaybackInfoMediaStreams(mediaSource, { preferredLangs = ['eng', 'en'], allowHevc = false } = {}) {
+function analyzePlaybackInfoMediaStreams(mediaSource, policyOpts = {}) {
   const rawStreams = Array.isArray(mediaSource?.MediaStreams) ? mediaSource.MediaStreams : [];
   if (!rawStreams.length) return null;
   const videoRaw = rawStreams.find((s) => String(s?.Type || '').toLowerCase() === 'video') || null;
@@ -139,7 +287,7 @@ function analyzePlaybackInfoMediaStreams(mediaSource, { preferredLangs = ['eng',
   }
   const runTicks = Number(mediaSource?.RunTimeTicks || 0);
   const durationSeconds = Number.isFinite(runTicks) && runTicks > 0 ? runTicks / 10000000 : 0;
-  return analyzeStreams({ streams: fakeStreams, format: { duration: durationSeconds } }, { preferredLangs, allowHevc });
+  return analyzeStreams({ streams: fakeStreams, format: { duration: durationSeconds } }, policyOpts);
 }
 
 function parseJellyfinRoutePrefix(pathname) {
@@ -156,11 +304,11 @@ function parseJellyfinRoutePrefix(pathname) {
   return null;
 }
 
-function analyzeStreams(probeJson, { preferredLangs = ['eng', 'en'], allowHevc = false } = {}) {
+function analyzeStreams(probeJson, { preferredLangs = ['eng', 'en'], allowHevc = false, allow10Bit = false, allowedVideo = null, allowedAudio = null, maxHeight = 0, audioTarget = 'aac', audioChannels = 2 } = {}) {
   const streams = Array.isArray(probeJson?.streams) ? probeJson.streams : [];
   const video = streams.find((s) => s && s.codec_type === 'video') || null;
   const audioStreams = streams.filter((s) => s && s.codec_type === 'audio');
-  const audio = selectBestAudioStream(audioStreams, preferredLangs);
+  const audio = selectBestAudioStream(audioStreams, preferredLangs, { allowedAudio });
   const subtitles = extractSubtitleStreams(streams);
   const durationRaw = Number(probeJson?.format?.duration || video?.duration || 0);
   const durationSeconds = Number.isFinite(durationRaw) && durationRaw > 0 ? durationRaw : 0;
@@ -170,11 +318,13 @@ function analyzeStreams(probeJson, { preferredLangs = ['eng', 'en'], allowHevc =
     audioCodec: audio?.codec_name || null,
     audioIndex: Number.isInteger(audio?.index) ? audio.index : null,
     audioLanguage: audio?.tags?.language || null,
+    audioTarget,
+    audioChannels,
     hdr: isHdrStream(video),
     subtitles,
     durationSeconds,
-    transcodeVideo: needsVideoTranscode(video, { allowHevc }),
-    transcodeAudio: needsAudioTranscode(audio),
+    transcodeVideo: needsVideoTranscode(video, { allowHevc, allow10Bit, allowedVideo, maxHeight }),
+    transcodeAudio: needsAudioTranscode(audio, { allowedAudio }),
   };
 }
 
@@ -190,13 +340,15 @@ function makeSessionKey({
   msId,
   transcodeVideo = false,
   transcodeAudio = true,
+  audioCodec = 'aac',
+  audioChannels = 2,
   audioIndex = null,
   burnSubIndex = null,
   hdr = false,
   maxHeight = 0,
   maxBitrate = '',
 }) {
-  const raw = `${itemId}_${msId}_v${transcodeVideo ? 1 : 0}_a${transcodeAudio ? 1 : 0}_i${audioIndex ?? 'd'}_s${burnSubIndex ?? 'n'}_hdr${hdr ? 1 : 0}_h${maxHeight || 0}_b${String(maxBitrate || 'auto').trim().toLowerCase()}`;
+  const raw = `${itemId}_${msId}_v${transcodeVideo ? 1 : 0}_a${transcodeAudio ? 1 : 0}_${audioCodec}${audioChannels}_i${audioIndex ?? 'd'}_s${burnSubIndex ?? 'n'}_hdr${hdr ? 1 : 0}_h${maxHeight || 0}_b${String(maxBitrate || 'auto').trim().toLowerCase()}`;
   const clean = sanitizeId(raw);
   if (clean && clean.length <= 96) return clean;
   const digest = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24);
@@ -257,6 +409,8 @@ function buildFfmpegArgs({
   burnSubIndex = null,
   transcodeVideo = false,
   transcodeAudio = true,
+  audioCodec = 'aac',
+  audioChannels = 2,
   encoderMode = 'libx264',
   hdr = false,
   maxBitrate = '',
@@ -325,7 +479,12 @@ function buildFfmpegArgs({
     args.push('-c:v', 'copy');
   }
   if (transcodeAudio) {
-    args.push('-c:a', 'aac', '-ac', '2', '-b:a', '192k');
+    if (String(audioCodec).toLowerCase() === 'ac3') {
+      const ch = Math.max(2, Math.min(6, Number(audioChannels) || 6));
+      args.push('-c:a', 'ac3', '-ac', String(ch), '-b:a', ch >= 6 ? '384k' : '192k');
+    } else {
+      args.push('-c:a', 'aac', '-ac', '2', '-b:a', '192k');
+    }
   } else {
     args.push('-c:a', 'copy');
   }
@@ -351,6 +510,10 @@ function rewritePlaybackInfoForBrowser(
     routePrefix = '/jellyfin',
     transcodeVideo,
     transcodeAudio,
+    audioCodec = 'aac',
+    audioChannels = 2,
+    maxHeight = 0,
+    maxBitrate = '',
     durationSeconds = 0,
     audioIndex = null,
     requestedAudioIndex = null,
@@ -377,6 +540,9 @@ function rewritePlaybackInfoForBrowser(
   const durParam = durationSeconds > 0 ? `&dur=${encodeURIComponent(durationSeconds.toFixed(3))}` : '';
   const audParam = Number.isInteger(effectiveAudioIndex) ? `&aidx=${effectiveAudioIndex}` : '';
   const subParam = burnSub ? `&sidx=${burnSub.index}` : '';
+  const acodecParam = (transcodeAudio && audioCodec && audioCodec !== 'aac') ? `&acodec=${encodeURIComponent(audioCodec)}&ach=${Number(audioChannels) || 2}` : '';
+  const maxhParam = maxHeight > 0 ? `&maxh=${Math.floor(maxHeight)}` : '';
+  const maxbrParam = maxBitrate ? `&maxbr=${encodeURIComponent(maxBitrate)}` : '';
   const hdrParam = hdr ? '&hdr=1' : '';
   for (const ms of cloned.MediaSources) {
     const msId = sanitizeId(String(ms.Id || itemId)) || itemId;
@@ -385,7 +551,7 @@ function rewritePlaybackInfoForBrowser(
     ms.SupportsTranscoding = true;
     ms.TranscodingSubProtocol = 'hls';
     ms.TranscodingContainer = 'ts';
-    ms.TranscodingUrl = `${prefix}/Videos/${encodeURIComponent(itemId)}/transcode/master.m3u8?MediaSourceId=${encodeURIComponent(msId)}&v=${effectiveTranscodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durParam}${audParam}${subParam}${hdrParam}${keyParam}`;
+    ms.TranscodingUrl = `${prefix}/Videos/${encodeURIComponent(itemId)}/transcode/master.m3u8?MediaSourceId=${encodeURIComponent(msId)}&v=${effectiveTranscodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durParam}${audParam}${subParam}${acodecParam}${maxhParam}${maxbrParam}${hdrParam}${keyParam}`;
     if (Array.isArray(subtitles) && subtitles.length) {
       const existing = Array.isArray(ms.MediaStreams) ? ms.MediaStreams.filter((s) => s.Type !== 'Subtitle') : [];
       for (const sub of subtitles) {
@@ -486,6 +652,7 @@ function verifyStreamToken(token, secret, nowMs = Date.now()) {
 }
 
 module.exports = {
+  DEVICE_PRESETS,
   SEGMENT_DURATION,
   analyzePlaybackInfoMediaStreams,
   analyzeStreams,
@@ -494,13 +661,16 @@ module.exports = {
   buildMasterPlaylist,
   buildVodPlaylist,
   createProgressParser,
+  evaluateDeviceProfile,
   extractSubtitleStreams,
   isBrowserUserAgent,
   isHdrStream,
   makeSessionKey,
   needsAudioTranscode,
   needsVideoTranscode,
+  normalizeCodecAlias,
   normalizeLangList,
+  parseDeviceProfileRules,
   parseJellyfinRoutePrefix,
   parseProgressChunk,
   rewritePlaybackInfoForBrowser,

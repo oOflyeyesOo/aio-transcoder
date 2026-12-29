@@ -12,12 +12,14 @@ const {
   buildMasterPlaylist,
   buildVodPlaylist,
   createProgressParser,
+  evaluateDeviceProfile,
   extractSubtitleStreams,
   isBrowserUserAgent,
   isHdrStream,
   makeSessionKey,
   needsAudioTranscode,
   needsVideoTranscode,
+  parseDeviceProfileRules,
   parseJellyfinRoutePrefix,
   parseProgressChunk,
   rewritePlaybackInfoForBrowser,
@@ -174,14 +176,14 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
-    assert.equal(body.version, '1.2.1');
+    assert.equal(body.version, '1.3.0');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
     assert.equal(typeof body.vttCacheSize, 'number');
 
     const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
     assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).version, '1.2.1');
+    assert.equal((await statusRes.json()).version, '1.3.0');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);
@@ -263,4 +265,49 @@ test('parseJellyfinRoutePrefix handles profile-scoped /jellyfin/<uuid>/<enc>/ UR
     { itemId: 'ep2', routePrefix: '/jellyfin/abc-uuid/enc-pw', transcodeVideo: true, transcodeAudio: true }
   );
   assert.ok(prefixed.MediaSources[0].TranscodingUrl.startsWith('/jellyfin/abc-uuid/enc-pw/Videos/ep2/transcode/master.m3u8'));
+});
+
+test('DeviceProfile TV negotiation, named presets, and AC3 5.1 surround remux work together', () => {
+  const rules = parseDeviceProfileRules('tizen:tv-safe,livingroom:tv-ac3,shield:direct');
+
+  // Shield rule forces untouched Direct Play
+  assert.equal(evaluateDeviceProfile({ DirectPlayProfiles: [{ VideoCodec: 'h264' }] }, 'ShieldTV', { deviceRules: rules }).passthrough, true);
+
+  // Tizen rule overrides lying DeviceProfile to H.264 1080p SDR + AAC 2.0
+  const tizen = evaluateDeviceProfile({ DirectPlayProfiles: [{ VideoCodec: 'hevc', AudioCodec: 'truehd' }] }, 'Mozilla/5.0 SMART-TV Tizen 7.0', { deviceRules: rules });
+  assert.equal(tizen.maxHeight, 1080);
+  assert.equal(tizen.audioTarget, 'aac');
+  assert.equal(tizen.allowHevc, false);
+
+  // Automatic DeviceProfile negotiation: TV supports HEVC + AC3/EAC3/AAC (no DTS/TrueHD)
+  const tvProfile = { DirectPlayProfiles: [{ VideoCodec: 'h264,hevc', AudioCodec: 'aac,ac3,eac3' }] };
+  const tvPolicy = evaluateDeviceProfile(tvProfile, 'JellyfinRoku/3.1', { deviceRules: rules });
+  assert.equal(tvPolicy.passthrough, false);
+  assert.equal(tvPolicy.allowHevc, true);
+  assert.equal(tvPolicy.audioTarget, 'ac3');
+  assert.equal(tvPolicy.audioChannels, 6);
+
+  const probe = {
+    streams: [
+      { index: 0, codec_type: 'video', codec_name: 'hevc', pix_fmt: 'yuv420p10le' },
+      { index: 1, codec_type: 'audio', codec_name: 'truehd', tags: { language: 'eng' } },
+    ],
+  };
+  const tvAnalysis = analyzeStreams(probe, tvPolicy);
+  assert.equal(tvAnalysis.transcodeVideo, false);
+  assert.equal(tvAnalysis.transcodeAudio, true);
+
+  const ac3Args = buildFfmpegArgs({
+    inputUrl: 'http://aiostreams:3000/jellyfin/Videos/x/stream',
+    transcodeVideo: false,
+    transcodeAudio: true,
+    audioCodec: 'ac3',
+    audioChannels: 6,
+    outputDir: '/tmp/tc/tv1',
+  });
+  assert.ok(ac3Args.includes('ac3') && ac3Args.includes('384k') && ac3Args[ac3Args.indexOf('-ac') + 1] === '6');
+
+  const kAac = makeSessionKey({ itemId: 'ep1', msId: 'ms1', transcodeAudio: true, audioCodec: 'aac', audioChannels: 2 });
+  const kAc3 = makeSessionKey({ itemId: 'ep1', msId: 'ms1', transcodeAudio: true, audioCodec: 'ac3', audioChannels: 6 });
+  assert.notEqual(kAac, kAc3);
 });

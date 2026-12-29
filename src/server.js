@@ -13,14 +13,14 @@ const {
   SEGMENT_DURATION,
   analyzePlaybackInfoMediaStreams,
   analyzeStreams,
-  browserSupportsHevc,
   buildFfmpegArgs,
   buildMasterPlaylist,
   buildVodPlaylist,
   createProgressParser,
-  isBrowserUserAgent,
+  evaluateDeviceProfile,
   makeSessionKey,
   normalizeLangList,
+  parseDeviceProfileRules,
   parseJellyfinRoutePrefix,
   rewritePlaybackInfoForBrowser,
   sanitizeId,
@@ -28,7 +28,8 @@ const {
   verifyStreamToken,
 } = require('./codec_policy');
 
-const SERVICE_VERSION = '1.2.1';
+const SERVICE_VERSION = '1.3.0';
+const DEVICE_RULES = parseDeviceProfileRules(process.env.TRANSCODER_DEVICE_PROFILES || '');
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');
 const CACHE_ROOT = process.env.TRANSCODER_CACHE_DIR || path.join(os.tmpdir(), 'transcode-cache');
@@ -270,7 +271,7 @@ function evictOldestIfNeeded() {
   }
 }
 
-function probeUpstreamStream(streamUrl, authHeaders = {}, allowHevc = false, cacheKey = '') {
+function probeUpstreamStream(streamUrl, authHeaders = {}, policyOpts = {}, cacheKey = '') {
   if (cacheKey) {
     const cached = getCachedProbe(cacheKey);
     if (cached) return Promise.resolve(cached);
@@ -293,7 +294,7 @@ function probeUpstreamStream(streamUrl, authHeaders = {}, allowHevc = false, cac
         return resolve(null);
       }
       try {
-        const analysis = analyzeStreams(JSON.parse(stdout), { preferredLangs: PREFERRED_LANGS, allowHevc });
+        const analysis = analyzeStreams(JSON.parse(stdout), { preferredLangs: PREFERRED_LANGS, ...policyOpts });
         if (cacheKey) setCachedProbe(cacheKey, analysis);
         resolve(analysis);
       } catch (_) {
@@ -327,6 +328,8 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
     burnSubIndex: session.burnSubIndex,
     transcodeVideo: session.transcodeVideo,
     transcodeAudio: session.transcodeAudio,
+    audioCodec: session.audioCodec || 'aac',
+    audioChannels: session.audioChannels || 2,
     encoderMode,
     hdr: session.hdr,
     maxBitrate: session.maxBitrate || MAX_BITRATE,
@@ -365,6 +368,8 @@ function ensureTranscodeSession({
   inputUrl,
   transcodeVideo,
   transcodeAudio,
+  audioCodec = 'aac',
+  audioChannels = 2,
   audioIndex = null,
   burnSubIndex = null,
   hdr = false,
@@ -396,6 +401,8 @@ function ensureTranscodeSession({
     lastSpawnMs: 0,
     transcodeVideo,
     transcodeAudio,
+    audioCodec,
+    audioChannels,
     audioIndex,
     burnSubIndex,
     hdr,
@@ -474,7 +481,10 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
       const raw = Buffer.concat(chunks);
       const isJson = String(upstreamRes.headers['content-type'] || '').includes('application/json');
       const ua = req.headers['user-agent'];
-      if (upstreamRes.statusCode !== 200 || !isJson || !isBrowserUserAgent(ua)) {
+      const deviceHint = String(req.headers['x-device-name'] || parsedUrl.searchParams.get('DeviceId') || bodyJson?.DeviceId || '');
+      const cleanPrefix = String(routePrefix || '/jellyfin').replace(/\/+$/, '');
+      const policy = evaluateDeviceProfile(deviceProfile, ua, { deviceRules: DEVICE_RULES, routePrefix: cleanPrefix, deviceHint });
+      if (upstreamRes.statusCode !== 200 || !isJson || policy.passthrough) {
         res.writeHead(upstreamRes.statusCode || 200, upstreamRes.headers);
         res.end(raw);
         return;
@@ -498,30 +508,33 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
 
       const apiKey = parsedUrl.searchParams.get('api_key') || parsedUrl.searchParams.get('ApiKey') || '';
       const keyQs = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : '';
-      const cleanPrefix = String(routePrefix || '/jellyfin').replace(/\/+$/, '');
       const probeUrl = `${UPSTREAM_URL.origin}${cleanPrefix}/Videos/${encodeURIComponent(itemId)}/stream?MediaSourceId=${encodeURIComponent(msId)}&Static=true${keyQs}`;
-      const allowHevc = browserSupportsHevc(deviceProfile, ua);
-      const cacheKey = `${cleanPrefix}:${itemId}:${msId}:${allowHevc ? 1 : 0}`;
-      let analysis = await probeUpstreamStream(probeUrl, req.headers, allowHevc, cacheKey);
+      const policyKey = `${policy.source}_${policy.allowHevc ? 1 : 0}_${policy.audioTarget}_${policy.maxHeight || 0}`;
+      const cacheKey = `${cleanPrefix}:${itemId}:${msId}:${policyKey}`;
+      let analysis = await probeUpstreamStream(probeUrl, req.headers, policy, cacheKey);
       let analysisSource = 'ffprobe';
       if (!analysis) {
-        analysis = analyzePlaybackInfoMediaStreams(firstMs, { preferredLangs: PREFERRED_LANGS, allowHevc });
+        analysis = analyzePlaybackInfoMediaStreams(firstMs, { preferredLangs: PREFERRED_LANGS, ...policy });
         analysisSource = 'mediaStreams';
       }
 
       if (!analysis || (!analysis.transcodeVideo && !analysis.transcodeAudio)) {
-        console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} prefix=${cleanPrefix} source=${analysis ? analysisSource : 'none'} video=${analysis?.videoCodec || '?'} audio=${analysis?.audioCodec || '?'}`);
+        console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} prefix=${cleanPrefix} policy=${policy.source} source=${analysis ? analysisSource : 'none'} video=${analysis?.videoCodec || '?'} audio=${analysis?.audioCodec || '?'}`);
         res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
         res.end(raw);
         return;
       }
 
-      console.log(`[transcoder] PlaybackInfo rewrite item=${itemId} prefix=${cleanPrefix} source=${analysisSource} v=${analysis.videoCodec || '?'}(${analysis.transcodeVideo ? 'tx' : 'copy'}) a=${analysis.audioCodec || '?'}(${analysis.transcodeAudio ? 'aac' : 'copy'}) hdr=${analysis.hdr}`);
+      console.log(`[transcoder] PlaybackInfo rewrite item=${itemId} prefix=${cleanPrefix} policy=${policy.source} source=${analysisSource} v=${analysis.videoCodec || '?'}(${analysis.transcodeVideo ? 'tx' : 'copy'}) a=${analysis.audioCodec || '?'}(${analysis.transcodeAudio ? policy.audioTarget : 'copy'}) hdr=${analysis.hdr}`);
       const rewritten = rewritePlaybackInfoForBrowser(payload, {
         itemId,
         routePrefix: cleanPrefix,
         transcodeVideo: analysis.transcodeVideo,
         transcodeAudio: analysis.transcodeAudio,
+        audioCodec: policy.audioTarget,
+        audioChannels: policy.audioChannels,
+        maxHeight: policy.maxHeight || 0,
+        maxBitrate: policy.maxBitrate || '',
         durationSeconds: analysis.durationSeconds,
         audioIndex: analysis.audioIndex,
         requestedAudioIndex,
@@ -592,6 +605,10 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
 
   const transcodeVideo = parsedUrl.searchParams.get('v') === '1';
   const transcodeAudio = parsedUrl.searchParams.get('a') !== '0';
+  const rawAcodec = String(parsedUrl.searchParams.get('acodec') || 'aac').toLowerCase();
+  const audioCodec = rawAcodec === 'ac3' ? 'ac3' : 'aac';
+  const rawAch = Number(parsedUrl.searchParams.get('ach') || (audioCodec === 'ac3' ? 6 : 2));
+  const audioChannels = audioCodec === 'ac3' ? Math.max(2, Math.min(6, rawAch || 6)) : 2;
   const hdr = parsedUrl.searchParams.get('hdr') === '1';
   const durationSeconds = Number(parsedUrl.searchParams.get('dur') || 0) || 0;
   const rawAidx = parsedUrl.searchParams.get('aidx');
@@ -602,12 +619,15 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
   const qMaxBr = parsedUrl.searchParams.get('maxbr') || '';
   const effectiveHeight = qMaxHeight > 0 ? qMaxHeight : MAX_HEIGHT;
   const effectiveBr = qMaxBr || MAX_BITRATE;
-  const qs = `MediaSourceId=${encodeURIComponent(msId)}&v=${transcodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durationSeconds > 0 ? `&dur=${encodeURIComponent(durationSeconds)}` : ''}${audioIndex !== null ? `&aidx=${audioIndex}` : ''}${burnSubIndex !== null ? `&sidx=${burnSubIndex}` : ''}${hdr ? '&hdr=1' : ''}${qMaxHeight > 0 ? `&maxh=${qMaxHeight}` : ''}${qMaxBr ? `&maxbr=${encodeURIComponent(qMaxBr)}` : ''}${keyQs}`;
+  const acodecQs = (transcodeAudio && audioCodec !== 'aac') ? `&acodec=${audioCodec}&ach=${audioChannels}` : '';
+  const qs = `MediaSourceId=${encodeURIComponent(msId)}&v=${transcodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durationSeconds > 0 ? `&dur=${encodeURIComponent(durationSeconds)}` : ''}${audioIndex !== null ? `&aidx=${audioIndex}` : ''}${burnSubIndex !== null ? `&sidx=${burnSubIndex}` : ''}${acodecQs}${hdr ? '&hdr=1' : ''}${qMaxHeight > 0 ? `&maxh=${qMaxHeight}` : ''}${qMaxBr ? `&maxbr=${encodeURIComponent(qMaxBr)}` : ''}${keyQs}`;
   const sessionKey = makeSessionKey({
     itemId,
     msId,
     transcodeVideo,
     transcodeAudio,
+    audioCodec,
+    audioChannels,
     audioIndex,
     burnSubIndex,
     hdr,
@@ -628,6 +648,8 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
       inputUrl,
       transcodeVideo,
       transcodeAudio,
+      audioCodec,
+      audioChannels,
       audioIndex,
       burnSubIndex,
       hdr,
@@ -657,6 +679,8 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
       inputUrl,
       transcodeVideo,
       transcodeAudio,
+      audioCodec,
+      audioChannels,
       audioIndex,
       burnSubIndex,
       hdr,
@@ -731,6 +755,7 @@ function healthSnapshot() {
     service: 'aio-transcoder',
     version: SERVICE_VERSION,
     encoderMode: ENCODER_MODE,
+    deviceProfileRules: DEVICE_RULES.length,
     activeJobs: sessions.size,
     maxJobs: MAX_JOBS,
     probeCacheSize: probeCache.size,

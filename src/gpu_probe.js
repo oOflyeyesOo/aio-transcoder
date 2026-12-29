@@ -8,8 +8,10 @@ const CANDIDATE_MODES = ['nvenc', 'qsv', 'vaapi'];
 function testEncoder(mode) {
   const args = ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=64x64:d=0.1'];
   if (mode === 'nvenc') {
+    if (!fs.existsSync('/dev/nvidia0') && !fs.existsSync('/dev/nvidiactl')) return false;
     args.push('-c:v', 'h264_nvenc', '-f', 'null', '-');
   } else if (mode === 'qsv') {
+    if (!fs.existsSync('/dev/dri/renderD128')) return false;
     args.push('-init_hw_device', 'qsv=hw', '-filter_hw_device', 'hw', '-vf', 'format=nv12,hwupload=extra_hw_frames=16', '-c:v', 'h264_qsv', '-f', 'null', '-');
   } else if (mode === 'vaapi') {
     if (!fs.existsSync('/dev/dri/renderD128')) return false;

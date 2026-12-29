@@ -92,6 +92,7 @@ test('buildFfmpegArgs supports HDR tone-map, PGS burn-in overlay, -progress, and
   assert.ok(cpuHdr.some((a) => a.includes('[0:v:0][0:4]overlay') && a.includes('tonemap=tonemap=hable')));
   assert.ok(cpuHdr.includes('-maxrate') && cpuHdr[cpuHdr.indexOf('-maxrate') + 1] === '8M');
   assert.ok(cpuHdr.includes('-bufsize') && cpuHdr[cpuHdr.indexOf('-bufsize') + 1] === '16M');
+  assert.ok(cpuHdr.includes('independent_segments+temp_file'));
 
   const nvenc = buildFfmpegArgs({
     inputUrl: 'http://aiostreams:3000/jellyfin/Videos/x/stream',
@@ -175,14 +176,14 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
-    assert.equal(body.version, '1.3.2');
+    assert.equal(body.version, '1.4.0');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
     assert.equal(typeof body.vttCacheSize, 'number');
 
     const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
     assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).version, '1.3.2');
+    assert.equal((await statusRes.json()).version, '1.4.0');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);

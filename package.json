@@ -1,6 +1,6 @@
 {
   "name": "aio-transcoder",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": "FFmpeg HLS transcoding & muxing proxy sidecar for AIOStreams",
   "main": "src/server.js",
   "scripts": {

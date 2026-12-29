@@ -6,7 +6,7 @@
 
 Makes movies and shows from AIOStreams play smoothly with sound, subtitles, and accurate colors right in your web browser.
 
-![Version](https://img.shields.io/badge/version-v1.3.2-10B981?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.4.0-10B981?style=flat-square)
 ![For AIOStreams](https://img.shields.io/badge/Built%20for-AIOStreams%20%26%20All--Local-6366F1?style=flat-square)
 ![Container](https://img.shields.io/badge/ghcr.io-aio--transcoder-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![Hardware](https://img.shields.io/badge/HW%20Accel-NVENC%20%7C%20QSV%20%7C%20VAAPI%20%7C%20CPU-7C3AED?style=flat-square)
@@ -34,7 +34,7 @@ Makes movies and shows from AIOStreams play smoothly with sound, subtitles, and 
 | **Lower CPU with GPU acceleration** | Auto-probes **NVIDIA NVENC**, **Intel QSV**, and **VAAPI** (`h264_nvenc`, `h264_qsv`, `h264_vaapi`), with automatic fallback to **`libx264`** if hardware encoding fails. |
 | **Smoother streaming on slower connections** | Builds a multi-variant **HLS ABR ladder** (Original + **720p** rung) with `2× maxrate` VBR buffer sizing. |
 | **Reliable text & Blu-ray subtitles** | Extracts text tracks to cached **WebVTT (`.vtt`)** (auth headers forwarded) and burns in **PGS / VOBSUB** bitmap subtitles on demand. |
-| **Instant scrubbing & fast startup** | Caches `ffprobe` metadata for **15 min** (with `MediaStreams` fallback for slow Usenet/NZB streams), coalesces seeks (`350ms`), and serves **follow-seek VOD HLS**. |
+| **Instant scrubbing & fast startup** | Keep-alive upstream pooling, in-flight `ffprobe`/`.vtt` deduplication, atomic HLS segments (`temp_file`), `50ms` async polling, `15m` probe cache (with `MediaStreams` fallback for slow Usenet/NZB streams), and `350ms` seek coalescing. |
 | **Live status & built-in dashboard** | Real-time FFmpeg `-progress` speed, active jobs, probe/VTT caches, CPU/RAM, and segment cache usage at **`/transcoder/ui`**, **`/api/status`**, and **`/health`**. |
 | **Safe by default** | HMAC-signed stream tokens for optional Stremio Web mode, hashed session keys, startup orphan cache cleanup, and graceful `SIGTERM`/`SIGINT` shutdown. |
 

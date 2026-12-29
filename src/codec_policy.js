@@ -377,12 +377,14 @@ function buildFfmpegArgs({
   if (Number.isFinite(startSeconds) && startSeconds > 0) {
     args.push('-ss', String(Math.floor(startSeconds)));
   }
-  args.push(
-    '-reconnect', '1',
-    '-reconnect_streamed', '1',
-    '-reconnect_delay_max', '5',
-    '-i', inputUrl
-  );
+  if (/^https?:\/\//i.test(String(inputUrl || ''))) {
+    args.push(
+      '-reconnect', '1',
+      '-reconnect_streamed', '1',
+      '-reconnect_delay_max', '5'
+    );
+  }
+  args.push('-i', inputUrl);
 
   const hasBurnSub = Number.isInteger(burnSubIndex);
   const mustEncodeVideo = transcodeVideo || hasBurnSub;
@@ -447,7 +449,7 @@ function buildFfmpegArgs({
     '-hls_time', String(segDuration),
     '-hls_list_size', '0',
     '-start_number', String(Math.max(0, Math.floor(startNumber))),
-    '-hls_flags', 'independent_segments',
+    '-hls_flags', 'independent_segments+temp_file',
     '-hls_segment_filename', `${outputDir}/seg_%05d.ts`,
     `${outputDir}/index.m3u8`
   );

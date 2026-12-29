@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('node:http');
+const https = require('node:https');
 const net = require('node:net');
 const os = require('node:os');
 const fs = require('node:fs');
@@ -27,9 +28,12 @@ const {
   verifyStreamToken,
 } = require('./codec_policy');
 
-const SERVICE_VERSION = '1.3.2';
+const SERVICE_VERSION = '1.4.0';
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');
+const UPSTREAM_IS_HTTPS = UPSTREAM_URL.protocol === 'https:';
+const UPSTREAM_TRANSPORT = UPSTREAM_IS_HTTPS ? https : http;
+const UPSTREAM_AGENT = new UPSTREAM_TRANSPORT.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 30000 });
 const CACHE_ROOT = process.env.TRANSCODER_CACHE_DIR || path.join(os.tmpdir(), 'transcode-cache');
 const MAX_JOBS = Math.max(1, Number(process.env.TRANSCODER_MAX_JOBS || 2));
 const IDLE_MS = Math.max(15000, Number(process.env.TRANSCODER_IDLE_SECONDS || 60) * 1000);
@@ -53,6 +57,9 @@ const sessions = new Map();
 const probeCache = new Map();
 // vttCacheKey -> { body, expiresAt }
 const vttCache = new Map();
+// In-flight request deduplication maps
+const inflightProbes = new Map();
+const inflightVtt = new Map();
 
 function cleanupOrphanCacheDirs() {
   try {
@@ -102,7 +109,7 @@ function escapeHtml(raw) {
 function renderDashboardHtml(snap) {
   const pct = snap.cacheCapMb > 0 ? Math.min(100, Math.round((snap.cacheMb / snap.cacheCapMb) * 100)) : 0;
   const rows = (snap.jobs || []).length
-    ? snap.jobs.map((j) => `<tr><td><code>${escapeHtml(j.key)}</code></td><td>${escapeHtml(j.encoder)}</td><td>${j.transcodeVideo ? 'Video' : 'Copy'} / ${j.transcodeAudio ? 'AAC' : 'Copy'}</td><td>${escapeHtml(j.speed || '—')}</td><td>${escapeHtml(j.fps ?? '—')}</td><td>${escapeHtml(j.outSeconds)}s</td><td>#${escapeHtml(j.startSegment)}</td></tr>`).join('')
+    ? snap.jobs.map((j) => `<tr><td><code>${escapeHtml(j.key)}</code></td><td>${escapeHtml(j.encoder)}</td><td>${j.transcodeVideo ? 'Video' : 'Copy'} / ${j.transcodeAudio ? escapeHtml(String(j.audioCodec || 'aac').toUpperCase()) : 'Copy'}</td><td>${escapeHtml(j.speed || '—')}</td><td>${escapeHtml(j.fps ?? '—')}</td><td>${escapeHtml(j.outSeconds)}s</td><td>#${escapeHtml(j.startSegment)}</td></tr>`).join('')
     : '<tr><td colspan="7" class="muted">No active transcode jobs.</td></tr>';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -167,7 +174,7 @@ function renderDashboardHtml(snap) {
       if (!d.jobs || !d.jobs.length) {
         body.innerHTML = '<tr><td colspan="7" class="muted">No active transcode jobs.</td></tr>';
       } else {
-        body.innerHTML = d.jobs.map((j) => '<tr><td><code>' + esc(j.key) + '</code></td><td>' + esc(j.encoder) + '</td><td>' + (j.transcodeVideo ? 'Video' : 'Copy') + ' / ' + (j.transcodeAudio ? 'AAC' : 'Copy') + '</td><td>' + esc(j.speed || '—') + '</td><td>' + esc(j.fps ?? '—') + '</td><td>' + esc(j.outSeconds) + 's</td><td>#' + esc(j.startSegment) + '</td></tr>').join('');
+        body.innerHTML = d.jobs.map((j) => '<tr><td><code>' + esc(j.key) + '</code></td><td>' + esc(j.encoder) + '</td><td>' + (j.transcodeVideo ? 'Video' : 'Copy') + ' / ' + (j.transcodeAudio ? esc(String(j.audioCodec || 'aac').toUpperCase()) : 'Copy') + '</td><td>' + esc(j.speed || '—') + '</td><td>' + esc(j.fps ?? '—') + '</td><td>' + esc(j.outSeconds) + 's</td><td>#' + esc(j.startSegment) + '</td></tr>').join('');
       }
     } catch (_) {}
   }, 2000);
@@ -214,13 +221,20 @@ function cacheStats() {
   let totalBytes = 0;
   const entries = [];
   for (const s of sessions.values()) {
-    if (!fs.existsSync(s.dir)) continue;
-    for (const name of fs.readdirSync(s.dir)) {
+    let names;
+    try {
+      names = fs.readdirSync(s.dir);
+    } catch (_) {
+      continue;
+    }
+    for (const name of names) {
       if (!/^seg_\d{5}\.ts$/.test(name)) continue;
       const full = path.join(s.dir, name);
-      const st = fs.statSync(full);
-      totalBytes += st.size;
-      entries.push({ full, size: st.size, mtimeMs: st.mtimeMs });
+      try {
+        const st = fs.statSync(full);
+        totalBytes += st.size;
+        entries.push({ full, size: st.size, mtimeMs: st.mtimeMs });
+      } catch (_) {}
     }
   }
   return { totalBytes, entries };
@@ -273,8 +287,10 @@ function probeUpstreamStream(streamUrl, authHeaders = {}, policyOpts = {}, cache
   if (cacheKey) {
     const cached = getCachedProbe(cacheKey);
     if (cached) return Promise.resolve(cached);
+    const pending = inflightProbes.get(cacheKey);
+    if (pending) return pending;
   }
-  return new Promise((resolve) => {
+  const promise = new Promise((resolve) => {
     const headerLines = formatAuthHeadersForFfmpeg(authHeaders);
     const args = [
       '-v', 'quiet',
@@ -299,16 +315,22 @@ function probeUpstreamStream(streamUrl, authHeaders = {}, policyOpts = {}, cache
         resolve(null);
       }
     });
+  }).finally(() => {
+    if (cacheKey) inflightProbes.delete(cacheKey);
   });
+  if (cacheKey) inflightProbes.set(cacheKey, promise);
+  return promise;
 }
 
 function waitForFile(filePath, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve) => {
     const check = () => {
-      if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) return resolve(true);
-      if (Date.now() >= deadline) return resolve(false);
-      setTimeout(check, 200);
+      fs.stat(filePath, (err, st) => {
+        if (!err && st && st.size > 0) return resolve(true);
+        if (Date.now() >= deadline) return resolve(false);
+        setTimeout(check, 50);
+      });
     };
     check();
   });
@@ -421,15 +443,16 @@ function ensureTranscodeSession({
 function proxyRequest(req, res) {
   const options = {
     hostname: UPSTREAM_URL.hostname,
-    port: UPSTREAM_URL.port || 80,
+    port: UPSTREAM_URL.port || (UPSTREAM_IS_HTTPS ? 443 : 80),
     path: req.url,
     method: req.method,
+    agent: UPSTREAM_AGENT,
     headers: {
       ...req.headers,
-      host: req.headers.host || `${UPSTREAM_URL.hostname}:${UPSTREAM_URL.port || 80}`,
+      host: req.headers.host || `${UPSTREAM_URL.hostname}:${UPSTREAM_URL.port || (UPSTREAM_IS_HTTPS ? 443 : 80)}`,
     },
   };
-  const upstreamReq = http.request(options, (upstreamRes) => {
+  const upstreamReq = UPSTREAM_TRANSPORT.request(options, (upstreamRes) => {
     res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
     upstreamRes.pipe(res);
   });
@@ -437,6 +460,11 @@ function proxyRequest(req, res) {
     if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Upstream aiostreams unreachable', detail: err.message }));
   });
+  const abortUpstream = () => {
+    if (!res.writableEnded) upstreamReq.destroy();
+  };
+  req.on('aborted', abortUpstream);
+  res.on('close', abortUpstream);
   req.pipe(upstreamReq);
 }
 
@@ -461,18 +489,19 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
 
   const options = {
     hostname: UPSTREAM_URL.hostname,
-    port: UPSTREAM_URL.port || 80,
+    port: UPSTREAM_URL.port || (UPSTREAM_IS_HTTPS ? 443 : 80),
     path: req.url,
     method: req.method,
+    agent: UPSTREAM_AGENT,
     headers: {
       ...req.headers,
-      host: req.headers.host || `${UPSTREAM_URL.hostname}:${UPSTREAM_URL.port || 80}`,
+      host: req.headers.host || `${UPSTREAM_URL.hostname}:${UPSTREAM_URL.port || (UPSTREAM_IS_HTTPS ? 443 : 80)}`,
       'accept-encoding': 'identity',
       'content-length': Buffer.byteLength(bodyBuf),
     },
   };
 
-  const upstreamReq = http.request(options, (upstreamRes) => {
+  const upstreamReq = UPSTREAM_TRANSPORT.request(options, (upstreamRes) => {
     const chunks = [];
     upstreamRes.on('data', (c) => chunks.push(c));
     upstreamRes.on('end', async () => {
@@ -560,26 +589,38 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
   upstreamReq.end();
 }
 
-function handleSubtitleVtt(res, inputUrl, subIndex, authHeaders = {}, cacheKey = '') {
+function extractSubtitleVtt(inputUrl, subIndex, authHeaders = {}, cacheKey = '') {
   if (cacheKey) {
     const cached = getCachedVtt(cacheKey);
-    if (cached) {
-      res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'private, max-age=900', 'X-Transcoder-Cache': 'HIT' });
-      return res.end(cached);
-    }
+    if (cached) return Promise.resolve({ body: cached, cache: 'HIT' });
+    const pending = inflightVtt.get(cacheKey);
+    if (pending) return pending.then((r) => (r ? { body: r.body, cache: 'HIT' } : null));
   }
-  const headerLines = formatAuthHeadersForFfmpeg(authHeaders);
-  const args = ['-hide_banner', '-loglevel', 'error'];
-  if (headerLines) args.push('-headers', `${headerLines}\r\n`);
-  args.push('-i', inputUrl, '-map', `0:${subIndex}`, '-f', 'webvtt', 'pipe:1');
-  execFile('ffmpeg', args, { timeout: 20000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
-    if (err || !stdout) {
+  const promise = new Promise((resolve) => {
+    const headerLines = formatAuthHeadersForFfmpeg(authHeaders);
+    const args = ['-hide_banner', '-loglevel', 'error'];
+    if (headerLines) args.push('-headers', `${headerLines}\r\n`);
+    args.push('-i', inputUrl, '-map', `0:${subIndex}`, '-f', 'webvtt', 'pipe:1');
+    execFile('ffmpeg', args, { timeout: 20000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      if (err || !stdout) return resolve(null);
+      if (cacheKey) setCachedVtt(cacheKey, stdout);
+      resolve({ body: stdout, cache: 'MISS' });
+    });
+  }).finally(() => {
+    if (cacheKey) inflightVtt.delete(cacheKey);
+  });
+  if (cacheKey) inflightVtt.set(cacheKey, promise);
+  return promise;
+}
+
+function handleSubtitleVtt(res, inputUrl, subIndex, authHeaders = {}, cacheKey = '') {
+  extractSubtitleVtt(inputUrl, subIndex, authHeaders, cacheKey).then((result) => {
+    if (!result) {
       res.writeHead(404);
       return res.end('Subtitle extraction failed');
     }
-    if (cacheKey) setCachedVtt(cacheKey, stdout);
-    res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'private, max-age=900', 'X-Transcoder-Cache': 'MISS' });
-    res.end(stdout);
+    res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'private, max-age=900', 'X-Transcoder-Cache': result.cache });
+    res.end(result.body);
   });
 }
 
@@ -597,7 +638,7 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
   const subMatch = tail.match(/^sub_(\d+)\.vtt$/);
   if (subMatch) {
     const subIdx = Number(subMatch[1]);
-    return handleSubtitleVtt(res, inputUrl, subIdx, req.headers, `${itemId}:${msId}:${subIdx}`);
+    return handleSubtitleVtt(res, inputUrl, subIdx, req.headers, `${cleanPrefix}:${itemId}:${msId}:${subIdx}`);
   }
 
   const transcodeVideo = parsedUrl.searchParams.get('v') === '1';
@@ -766,6 +807,7 @@ function healthSnapshot() {
       encoder: s.encoderMode,
       transcodeVideo: s.transcodeVideo,
       transcodeAudio: s.transcodeAudio,
+      audioCodec: s.audioCodec || 'aac',
       startSegment: s.startSegment,
       speed: s.progress?.speed || null,
       fps: s.progress?.fps || null,

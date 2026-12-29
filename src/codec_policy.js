@@ -291,6 +291,7 @@ function makeSessionKey({
   msId,
   transcodeVideo = false,
   transcodeAudio = true,
+  videoCodec = '',
   audioCodec = 'aac',
   audioChannels = 2,
   audioIndex = null,
@@ -312,14 +313,45 @@ function scaleBitrate(raw, multiplier = 2) {
   return `${Number(m[1]) * multiplier}${m[2]}`;
 }
 
-function buildMasterPlaylist({ querySuffix, transcodeVideo = false, maxHeight = 0 }) {
+function buildTranscodeReason({
+  videoCodec = '',
+  audioCodec = '',
+  transcodeVideo = false,
+  transcodeAudio = false,
+  audioTarget = 'aac',
+  audioChannels = 2,
+  hdr = false,
+  burnSubIndex = null,
+}) {
+  const parts = [];
+  if (transcodeVideo) {
+    const srcV = normalizeCodecAlias(videoCodec) || 'video';
+    parts.push(`${srcV}${hdr ? ' hdr' : ''} → h264${hdr ? ' sdr' : ''}`);
+  } else if (Number.isInteger(burnSubIndex)) {
+    parts.push('sub burn-in');
+  }
+  if (transcodeAudio) {
+    const srcA = normalizeCodecAlias(audioCodec) || 'audio';
+    const tgtA = String(audioTarget || 'aac').toLowerCase() === 'ac3'
+      ? `ac3 ${Math.max(2, Math.min(6, Number(audioChannels) || 6)) >= 6 ? '5.1' : '2.0'}`
+      : 'aac';
+    parts.push(`${srcA} → ${tgtA}`);
+  }
+  if (transcodeVideo && Number.isInteger(burnSubIndex)) {
+    parts.push('sub burn-in');
+  }
+  return parts.join(' · ') || 'remux';
+}
+
+function buildMasterPlaylist({ querySuffix, transcodeVideo = false, maxHeight = 0, sourceHeight = 0 }) {
   const lines = [
     '#EXTM3U',
     '#EXT-X-VERSION:3',
     '#EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS="avc1.640028,mp4a.40.2"',
     `index.m3u8?${querySuffix}`,
   ];
-  if (transcodeVideo && (maxHeight === 0 || maxHeight > 720)) {
+  const srcAllows720 = !sourceHeight || sourceHeight > 720;
+  if (transcodeVideo && (maxHeight === 0 || maxHeight > 720) && srcAllows720) {
     lines.push(
       '#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2"',
       `index.m3u8?${querySuffix}&maxh=720&maxbr=3500k`
@@ -360,6 +392,7 @@ function buildFfmpegArgs({
   burnSubIndex = null,
   transcodeVideo = false,
   transcodeAudio = true,
+  videoCodec = '',
   audioCodec = 'aac',
   audioChannels = 2,
   encoderMode = 'libx264',
@@ -430,6 +463,9 @@ function buildFfmpegArgs({
     }
   } else {
     args.push('-c:v', 'copy');
+    if (normalizeCodecAlias(videoCodec) === 'hevc') {
+      args.push('-tag:v', 'hvc1');
+    }
   }
   if (transcodeAudio) {
     if (String(audioCodec).toLowerCase() === 'ac3') {
@@ -463,6 +499,9 @@ function rewritePlaybackInfoForBrowser(
     routePrefix = '/jellyfin',
     transcodeVideo,
     transcodeAudio,
+    videoCodec = '',
+    sourceAudioCodec = '',
+    videoHeight = 0,
     audioCodec = 'aac',
     audioChannels = 2,
     maxHeight = 0,
@@ -494,6 +533,11 @@ function rewritePlaybackInfoForBrowser(
   const audParam = Number.isInteger(effectiveAudioIndex) ? `&aidx=${effectiveAudioIndex}` : '';
   const subParam = burnSub ? `&sidx=${burnSub.index}` : '';
   const acodecParam = (transcodeAudio && audioCodec && audioCodec !== 'aac') ? `&acodec=${encodeURIComponent(audioCodec)}&ach=${Number(audioChannels) || 2}` : '';
+  const vcodecNorm = normalizeCodecAlias(videoCodec);
+  const vcodecParam = vcodecNorm ? `&vcodec=${encodeURIComponent(vcodecNorm)}` : '';
+  const srcAcodecNorm = normalizeCodecAlias(sourceAudioCodec);
+  const sacodecParam = srcAcodecNorm ? `&sacodec=${encodeURIComponent(srcAcodecNorm)}` : '';
+  const vhParam = Number(videoHeight) > 0 ? `&vh=${Math.floor(Number(videoHeight))}` : '';
   const maxhParam = maxHeight > 0 ? `&maxh=${Math.floor(maxHeight)}` : '';
   const maxbrParam = maxBitrate ? `&maxbr=${encodeURIComponent(maxBitrate)}` : '';
   const hdrParam = hdr ? '&hdr=1' : '';
@@ -504,7 +548,7 @@ function rewritePlaybackInfoForBrowser(
     ms.SupportsTranscoding = true;
     ms.TranscodingSubProtocol = 'hls';
     ms.TranscodingContainer = 'ts';
-    ms.TranscodingUrl = `${prefix}/Videos/${encodeURIComponent(itemId)}/transcode/master.m3u8?MediaSourceId=${encodeURIComponent(msId)}&v=${effectiveTranscodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durParam}${audParam}${subParam}${acodecParam}${maxhParam}${maxbrParam}${hdrParam}${keyParam}`;
+    ms.TranscodingUrl = `${prefix}/Videos/${encodeURIComponent(itemId)}/transcode/master.m3u8?MediaSourceId=${encodeURIComponent(msId)}&v=${effectiveTranscodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durParam}${audParam}${subParam}${acodecParam}${vcodecParam}${sacodecParam}${vhParam}${maxhParam}${maxbrParam}${hdrParam}${keyParam}`;
     if (Array.isArray(subtitles) && subtitles.length) {
       const existing = Array.isArray(ms.MediaStreams) ? ms.MediaStreams.filter((s) => s.Type !== 'Subtitle') : [];
       for (const sub of subtitles) {
@@ -611,6 +655,7 @@ module.exports = {
   browserSupportsHevc,
   buildFfmpegArgs,
   buildMasterPlaylist,
+  buildTranscodeReason,
   buildVodPlaylist,
   createProgressParser,
   evaluateDeviceProfile,

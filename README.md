@@ -6,7 +6,7 @@
 
 Makes movies and shows from AIOStreams play smoothly with sound, subtitles, and accurate colors right in your web browser.
 
-![Version](https://img.shields.io/badge/version-v1.4.0-10B981?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.5.0-10B981?style=flat-square)
 ![For AIOStreams](https://img.shields.io/badge/Built%20for-AIOStreams%20%26%20All--Local-6366F1?style=flat-square)
 ![Container](https://img.shields.io/badge/ghcr.io-aio--transcoder-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![Hardware](https://img.shields.io/badge/HW%20Accel-NVENC%20%7C%20QSV%20%7C%20VAAPI%20%7C%20CPU-7C3AED?style=flat-square)
@@ -32,10 +32,10 @@ Makes movies and shows from AIOStreams play smoothly with sound, subtitles, and 
 | **Fixes black screens & playback failures** | Transcodes incompatible video (**HEVC / 10-bit**) on demand to H.264, supporting both `/jellyfin/Items/...` and profile-scoped `/jellyfin/<uuid>/<enc>/Items/...` URLs. |
 | **Natural colors for HDR movies** | Detects **HDR10 / HLG / Dolby Vision** (`smpte2084`, `arib-std-b67`, `dovi`) and applies `zscale` + `hable` tone-mapping to SDR (`bt709`) before hardware upload. |
 | **Lower CPU with GPU acceleration** | Auto-probes **NVIDIA NVENC**, **Intel QSV**, and **VAAPI** (`h264_nvenc`, `h264_qsv`, `h264_vaapi`), with automatic fallback to **`libx264`** if hardware encoding fails. |
-| **Smoother streaming on slower connections** | Builds a multi-variant **HLS ABR ladder** (Original + **720p** rung) with `2× maxrate` VBR buffer sizing. |
+| **Smoother streaming on slower connections** | Builds a multi-variant **HLS ABR ladder** (Original + **720p** rung only when source > 720p), adds **`-tag:v hvc1`** on copied HEVC for Safari/Apple TV, and uses `2× maxrate` VBR buffer sizing. |
 | **Reliable text & Blu-ray subtitles** | Extracts text tracks to cached **WebVTT (`.vtt`)** (auth headers forwarded) and burns in **PGS / VOBSUB** bitmap subtitles on demand. |
-| **Instant scrubbing & fast startup** | Keep-alive upstream pooling, in-flight `ffprobe`/`.vtt` deduplication, atomic HLS segments (`temp_file`), `50ms` async polling, `15m` probe cache (with `MediaStreams` fallback for slow Usenet/NZB streams), and `350ms` seek coalescing. |
-| **Live status & built-in dashboard** | Real-time FFmpeg `-progress` speed, active jobs, probe/VTT caches, CPU/RAM, and segment cache usage at **`/transcoder/ui`**, **`/api/status`**, and **`/health`**. |
+| **Instant scrubbing & fast startup** | Keep-alive upstream pooling, in-flight `ffprobe`/`.vtt` deduplication, lazy FFmpeg spawn on first segment request for VOD playlists, atomic HLS segments (`temp_file`), `50ms` async polling, `15m` probe cache (`MediaStreams` fallback for slow Usenet/NZB), and `350ms` seek coalescing. |
+| **Live status & built-in dashboard** | Real-time FFmpeg `-progress` speed, **why it transcoded** reason badges (e.g. `hevc hdr → h264 sdr · eac3 → aac`), active jobs, probe/VTT caches, CPU/RAM, and segment cache usage at **`/transcoder/ui`**, **`/api/status`**, and **`/health`**. |
 | **Safe by default** | HMAC-signed stream tokens for optional Stremio Web mode, hashed session keys, startup orphan cache cleanup, and graceful `SIGTERM`/`SIGINT` shutdown. |
 
 ---

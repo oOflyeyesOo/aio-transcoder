@@ -16,6 +16,7 @@ const {
   analyzeStreams,
   buildFfmpegArgs,
   buildMasterPlaylist,
+  buildTranscodeReason,
   buildVodPlaylist,
   createProgressParser,
   evaluateDeviceProfile,
@@ -28,7 +29,7 @@ const {
   verifyStreamToken,
 } = require('./codec_policy');
 
-const SERVICE_VERSION = '1.4.0';
+const SERVICE_VERSION = '1.5.0';
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');
 const UPSTREAM_IS_HTTPS = UPSTREAM_URL.protocol === 'https:';
@@ -109,7 +110,7 @@ function escapeHtml(raw) {
 function renderDashboardHtml(snap) {
   const pct = snap.cacheCapMb > 0 ? Math.min(100, Math.round((snap.cacheMb / snap.cacheCapMb) * 100)) : 0;
   const rows = (snap.jobs || []).length
-    ? snap.jobs.map((j) => `<tr><td><code>${escapeHtml(j.key)}</code></td><td>${escapeHtml(j.encoder)}</td><td>${j.transcodeVideo ? 'Video' : 'Copy'} / ${j.transcodeAudio ? escapeHtml(String(j.audioCodec || 'aac').toUpperCase()) : 'Copy'}</td><td>${escapeHtml(j.speed || '—')}</td><td>${escapeHtml(j.fps ?? '—')}</td><td>${escapeHtml(j.outSeconds)}s</td><td>#${escapeHtml(j.startSegment)}</td></tr>`).join('')
+    ? snap.jobs.map((j) => `<tr><td><code>${escapeHtml(j.key)}</code></td><td>${escapeHtml(j.encoder)}</td><td>${escapeHtml(j.reason || (j.transcodeVideo ? 'Video' : 'Copy'))}</td><td>${escapeHtml(j.speed || '—')}</td><td>${escapeHtml(j.fps ?? '—')}</td><td>${escapeHtml(j.outSeconds)}s</td><td>#${escapeHtml(j.startSegment)}</td></tr>`).join('')
     : '<tr><td colspan="7" class="muted">No active transcode jobs.</td></tr>';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -147,7 +148,7 @@ function renderDashboardHtml(snap) {
     <div class="card"><div class="label">Free RAM</div><div class="val" id="mem">${escapeHtml(snap.memFreeMb)} MB</div></div>
   </div>
   <table>
-    <thead><tr><th>Session</th><th>Encoder</th><th>Mode</th><th>Speed</th><th>FPS</th><th>Encoded</th><th>Start Seg</th></tr></thead>
+    <thead><tr><th>Session</th><th>Encoder</th><th>Reason</th><th>Speed</th><th>FPS</th><th>Encoded</th><th>Start Seg</th></tr></thead>
     <tbody id="job-rows">${rows}</tbody>
   </table>
 </div>
@@ -174,7 +175,7 @@ function renderDashboardHtml(snap) {
       if (!d.jobs || !d.jobs.length) {
         body.innerHTML = '<tr><td colspan="7" class="muted">No active transcode jobs.</td></tr>';
       } else {
-        body.innerHTML = d.jobs.map((j) => '<tr><td><code>' + esc(j.key) + '</code></td><td>' + esc(j.encoder) + '</td><td>' + (j.transcodeVideo ? 'Video' : 'Copy') + ' / ' + (j.transcodeAudio ? esc(String(j.audioCodec || 'aac').toUpperCase()) : 'Copy') + '</td><td>' + esc(j.speed || '—') + '</td><td>' + esc(j.fps ?? '—') + '</td><td>' + esc(j.outSeconds) + 's</td><td>#' + esc(j.startSegment) + '</td></tr>').join('');
+        body.innerHTML = d.jobs.map((j) => '<tr><td><code>' + esc(j.key) + '</code></td><td>' + esc(j.encoder) + '</td><td>' + esc(j.reason || (j.transcodeVideo ? 'Video' : 'Copy')) + '</td><td>' + esc(j.speed || '—') + '</td><td>' + esc(j.fps ?? '—') + '</td><td>' + esc(j.outSeconds) + 's</td><td>#' + esc(j.startSegment) + '</td></tr>').join('');
       }
     } catch (_) {}
   }, 2000);
@@ -348,6 +349,7 @@ function spawnFfmpegForSession(session, startSegment, forceCpu = false) {
     burnSubIndex: session.burnSubIndex,
     transcodeVideo: session.transcodeVideo,
     transcodeAudio: session.transcodeAudio,
+    videoCodec: session.videoCodec || '',
     audioCodec: session.audioCodec || 'aac',
     audioChannels: session.audioChannels || 2,
     encoderMode,
@@ -388,6 +390,8 @@ function ensureTranscodeSession({
   inputUrl,
   transcodeVideo,
   transcodeAudio,
+  videoCodec = '',
+  sourceAudioCodec = '',
   audioCodec = 'aac',
   audioChannels = 2,
   audioIndex = null,
@@ -421,6 +425,18 @@ function ensureTranscodeSession({
     lastSpawnMs: 0,
     transcodeVideo,
     transcodeAudio,
+    videoCodec,
+    sourceAudioCodec,
+    reason: buildTranscodeReason({
+      videoCodec,
+      audioCodec: sourceAudioCodec,
+      transcodeVideo,
+      transcodeAudio,
+      audioTarget: audioCodec,
+      audioChannels,
+      hdr,
+      burnSubIndex,
+    }),
     audioCodec,
     audioChannels,
     audioIndex,
@@ -557,6 +573,9 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
         routePrefix: cleanPrefix,
         transcodeVideo: analysis.transcodeVideo,
         transcodeAudio: analysis.transcodeAudio,
+        videoCodec: analysis.videoCodec || '',
+        sourceAudioCodec: analysis.audioCodec || '',
+        videoHeight: analysis.videoHeight || 0,
         audioCodec: policy.audioTarget,
         audioChannels: policy.audioChannels,
         maxHeight: policy.maxHeight || 0,
@@ -647,6 +666,9 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
   const audioCodec = rawAcodec === 'ac3' ? 'ac3' : 'aac';
   const rawAch = Number(parsedUrl.searchParams.get('ach') || (audioCodec === 'ac3' ? 6 : 2));
   const audioChannels = audioCodec === 'ac3' ? Math.max(2, Math.min(6, rawAch || 6)) : 2;
+  const videoCodec = String(parsedUrl.searchParams.get('vcodec') || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+  const sourceAudioCodec = String(parsedUrl.searchParams.get('sacodec') || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+  const sourceHeight = Number(parsedUrl.searchParams.get('vh') || 0) || 0;
   const hdr = parsedUrl.searchParams.get('hdr') === '1';
   const durationSeconds = Number(parsedUrl.searchParams.get('dur') || 0) || 0;
   const rawAidx = parsedUrl.searchParams.get('aidx');
@@ -658,7 +680,10 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
   const effectiveHeight = qMaxHeight > 0 ? qMaxHeight : MAX_HEIGHT;
   const effectiveBr = qMaxBr || MAX_BITRATE;
   const acodecQs = (transcodeAudio && audioCodec !== 'aac') ? `&acodec=${audioCodec}&ach=${audioChannels}` : '';
-  const qs = `MediaSourceId=${encodeURIComponent(msId)}&v=${transcodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durationSeconds > 0 ? `&dur=${encodeURIComponent(durationSeconds)}` : ''}${audioIndex !== null ? `&aidx=${audioIndex}` : ''}${burnSubIndex !== null ? `&sidx=${burnSubIndex}` : ''}${acodecQs}${hdr ? '&hdr=1' : ''}${qMaxHeight > 0 ? `&maxh=${qMaxHeight}` : ''}${qMaxBr ? `&maxbr=${encodeURIComponent(qMaxBr)}` : ''}${keyQs}`;
+  const vcodecQs = videoCodec ? `&vcodec=${encodeURIComponent(videoCodec)}` : '';
+  const sacodecQs = sourceAudioCodec ? `&sacodec=${encodeURIComponent(sourceAudioCodec)}` : '';
+  const vhQs = sourceHeight > 0 ? `&vh=${sourceHeight}` : '';
+  const qs = `MediaSourceId=${encodeURIComponent(msId)}&v=${transcodeVideo ? 1 : 0}&a=${transcodeAudio ? 1 : 0}${durationSeconds > 0 ? `&dur=${encodeURIComponent(durationSeconds)}` : ''}${audioIndex !== null ? `&aidx=${audioIndex}` : ''}${burnSubIndex !== null ? `&sidx=${burnSubIndex}` : ''}${acodecQs}${vcodecQs}${sacodecQs}${vhQs}${hdr ? '&hdr=1' : ''}${qMaxHeight > 0 ? `&maxh=${qMaxHeight}` : ''}${qMaxBr ? `&maxbr=${encodeURIComponent(qMaxBr)}` : ''}${keyQs}`;
   const sessionKey = makeSessionKey({
     itemId,
     msId,
@@ -674,18 +699,25 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
   });
 
   if (tail === 'master.m3u8') {
-    const master = buildMasterPlaylist({ querySuffix: qs, transcodeVideo, maxHeight: effectiveHeight });
+    const master = buildMasterPlaylist({ querySuffix: qs, transcodeVideo, maxHeight: effectiveHeight, sourceHeight });
     res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
     return res.end(master);
   }
 
   if (tail === 'index.m3u8') {
     const vod = buildVodPlaylist(durationSeconds, qs);
+    if (vod) {
+      // Lazy-start FFmpeg on the first segment request so preloads/ABR switches don't spawn wasted jobs.
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
+      return res.end(vod);
+    }
     const session = ensureTranscodeSession({
       key: sessionKey,
       inputUrl,
       transcodeVideo,
       transcodeAudio,
+      videoCodec,
+      sourceAudioCodec,
       audioCodec,
       audioChannels,
       audioIndex,
@@ -695,10 +727,6 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
       maxHeight: effectiveHeight,
       requestedSegment: 0,
     });
-    if (vod) {
-      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
-      return res.end(vod);
-    }
     const playlistPath = path.join(session.dir, 'index.m3u8');
     const ready = await waitForFile(playlistPath, 15000);
     if (!ready) {
@@ -717,6 +745,8 @@ async function handleTranscodeRequest(req, res, parsedUrl, itemId, tail, routePr
       inputUrl,
       transcodeVideo,
       transcodeAudio,
+      videoCodec,
+      sourceAudioCodec,
       audioCodec,
       audioChannels,
       audioIndex,
@@ -808,6 +838,7 @@ function healthSnapshot() {
       transcodeVideo: s.transcodeVideo,
       transcodeAudio: s.transcodeAudio,
       audioCodec: s.audioCodec || 'aac',
+      reason: s.reason || null,
       startSegment: s.startSegment,
       speed: s.progress?.speed || null,
       fps: s.progress?.fps || null,

@@ -10,6 +10,7 @@ const {
   browserSupportsHevc,
   buildFfmpegArgs,
   buildMasterPlaylist,
+  buildTranscodeReason,
   buildVodPlaylist,
   createProgressParser,
   evaluateDeviceProfile,
@@ -176,14 +177,14 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
-    assert.equal(body.version, '1.4.0');
+    assert.equal(body.version, '1.5.0');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
     assert.equal(typeof body.vttCacheSize, 'number');
 
     const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
     assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).version, '1.4.0');
+    assert.equal((await statusRes.json()).version, '1.5.0');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);
@@ -306,4 +307,32 @@ test('Automatic DeviceProfile TV negotiation, local-decoder passthrough, and AC3
   const kAac = makeSessionKey({ itemId: 'ep1', msId: 'ms1', transcodeAudio: true, audioCodec: 'aac', audioChannels: 2 });
   const kAc3 = makeSessionKey({ itemId: 'ep1', msId: 'ms1', transcodeAudio: true, audioCodec: 'ac3', audioChannels: 6 });
   assert.notEqual(kAac, kAc3);
+});
+
+test('v1.5.0 adds hvc1 tag for copied HEVC, height-aware ABR 720p rung, and transcode reason labels', () => {
+  const hevcCopy = buildFfmpegArgs({
+    inputUrl: 'http://aiostreams:3000/jellyfin/Videos/x/stream',
+    transcodeVideo: false,
+    transcodeAudio: true,
+    videoCodec: 'hevc',
+    audioCodec: 'ac3',
+    audioChannels: 6,
+    outputDir: '/tmp/tc/hvc1',
+  });
+  assert.ok(hevcCopy.includes('-tag:v') && hevcCopy[hevcCopy.indexOf('-tag:v') + 1] === 'hvc1');
+
+  const master720 = buildMasterPlaylist({ querySuffix: 'MediaSourceId=ms1&v=1&a=1', transcodeVideo: true, maxHeight: 0, sourceHeight: 720 });
+  assert.equal(master720.includes('RESOLUTION=1280x720'), false);
+
+  const master2160 = buildMasterPlaylist({ querySuffix: 'MediaSourceId=ms1&v=1&a=1', transcodeVideo: true, maxHeight: 0, sourceHeight: 2160 });
+  assert.equal(master2160.includes('RESOLUTION=1280x720'), true);
+
+  assert.equal(
+    buildTranscodeReason({ videoCodec: 'hevc', audioCodec: 'eac3', transcodeVideo: true, transcodeAudio: true, audioTarget: 'aac', hdr: true }),
+    'hevc hdr → h264 sdr · eac3 → aac'
+  );
+  assert.equal(
+    buildTranscodeReason({ videoCodec: 'hevc', audioCodec: 'dts', transcodeVideo: false, transcodeAudio: true, audioTarget: 'ac3', audioChannels: 6 }),
+    'dts → ac3 5.1'
+  );
 });

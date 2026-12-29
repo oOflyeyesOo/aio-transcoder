@@ -1,6 +1,7 @@
 FROM node:22-alpine
 
-RUN apk add --no-cache ffmpeg wget libva mesa-va-gallium intel-media-driver libva-intel-driver \
+RUN apk add --no-cache ffmpeg wget libva mesa-va-gallium \
+    && if [ "$(uname -m)" = "x86_64" ]; then apk add --no-cache intel-media-driver libva-intel-driver; fi \
     && mkdir -p /app /tmp/transcode-cache \
     && chown -R node:node /app /tmp/transcode-cache
 

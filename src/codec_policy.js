@@ -7,7 +7,7 @@ const BROWSER_SAFE_VIDEO = new Set(['h264', 'vp8', 'vp9', 'av1']);
 const TEXT_SUBTITLE_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
 const BITMAP_SUBTITLE_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle']);
 const NATIVE_CLIENT_RE = /(jellyfin|infuse|kodi|mpv|vlc|stremio|okhttp|lavf|dalvik|cfnetwork|exoplayer)/i;
-const LOCAL_DECODER_CLIENT_RE = /(infuse|kodi|mpv|vlc|stremio|jellyfin\s*media\s*player|jellyfinmediaplayer|swiftfin|vidhub|nplayer|senplayer|outplayer|nova|lavf)/i;
+const LOCAL_DECODER_CLIENT_RE = /(aiostreams\s*desktop|infuse|kodi|mpv|vlc|stremio|jellyfin\s*media\s*player|jellyfinmediaplayer|swiftfin|vidhub|nplayer|senplayer|outplayer|nova|lavf)/i;
 const BROWSER_UA_RE = /(mozilla\/.*(chrome|firefox|safari|edg|opr))/i;
 const SEGMENT_DURATION = 4;
 
@@ -21,7 +21,22 @@ function normalizeCodecAlias(codec) {
   return c;
 }
 
-function evaluateDeviceProfile(deviceProfile, ua) {
+function extractClientName(authHeader) {
+  if (!authHeader || typeof authHeader !== 'string') return '';
+  const m = authHeader.match(/\bClient="([^"]+)"/i) || authHeader.match(/\bClient=([^,\s]+)/i);
+  return m ? m[1].trim() : '';
+}
+
+function evaluateDeviceProfile(deviceProfile, ua, authHeader = '') {
+  const clientName = extractClientName(authHeader);
+
+  // Players that bundle their own FFmpeg/libmpv/native decoders (including
+  // Electron-based desktop apps whose UA looks like Chromium) handle codecs
+  // locally. Check the Jellyfin Authorization Client name before UA.
+  if ((clientName && LOCAL_DECODER_CLIENT_RE.test(clientName)) || (ua && LOCAL_DECODER_CLIENT_RE.test(ua))) {
+    return { passthrough: true, source: 'local-decoder', client: clientName || undefined };
+  }
+
   if (isBrowserUserAgent(ua)) {
     const allowHevc = browserSupportsHevc(deviceProfile, ua);
     return {
@@ -36,12 +51,6 @@ function evaluateDeviceProfile(deviceProfile, ua) {
       maxHeight: 0,
       source: 'browser',
     };
-  }
-
-  // Players that bundle their own FFmpeg/libmpv/native decoders handle
-  // TrueHD/DTS/HEVC/HDR/PGS locally, even if a DeviceProfile omits a codec.
-  if (ua && LOCAL_DECODER_CLIENT_RE.test(ua)) {
-    return { passthrough: true, source: 'local-decoder' };
   }
 
   const dpList = Array.isArray(deviceProfile?.DirectPlayProfiles) ? deviceProfile.DirectPlayProfiles : [];
@@ -699,6 +708,7 @@ module.exports = {
   buildVodPlaylist,
   createProgressParser,
   evaluateDeviceProfile,
+  extractClientName,
   extractSubtitleStreams,
   isBrowserUserAgent,
   isHdrStream,

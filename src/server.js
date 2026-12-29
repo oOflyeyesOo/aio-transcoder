@@ -20,6 +20,7 @@ const {
   buildVodPlaylist,
   createProgressParser,
   evaluateDeviceProfile,
+  extractClientName,
   makeSessionKey,
   normalizeLangList,
   parseJellyfinRoutePrefix,
@@ -29,7 +30,7 @@ const {
   verifyStreamToken,
 } = require('./codec_policy');
 
-const SERVICE_VERSION = '1.6.0';
+const SERVICE_VERSION = '1.6.1';
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');
 const UPSTREAM_IS_HTTPS = UPSTREAM_URL.protocol === 'https:';
@@ -90,6 +91,16 @@ function setCachedVtt(cacheKey, body) {
     if (firstKey) vttCache.delete(firstKey);
   }
   vttCache.set(cacheKey, { body, expiresAt: Date.now() + VTT_CACHE_TTL_MS });
+}
+
+function redactSensitiveText(text) {
+  return String(text || '')
+    .replace(/-headers\s+[\s\S]*?(?=\s+https?:\/\/|$)/gi, '-headers [REDACTED]')
+    .replace(/(\bToken=)"[^"]*"/gi, '$1"[REDACTED]"')
+    .replace(/(\bToken=)[^,\s]+/gi, '$1[REDACTED]')
+    .replace(/([?&](?:api_key|apikey|token)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(authorization|x-emby-authorization|x-emby-token|x-mediabrowser-token|cookie):\s*[^\r\n]+/gi, '$1: [REDACTED]')
+    .replace(/(Bearer\s+)\S+/gi, '$1[REDACTED]');
 }
 
 function formatAuthHeadersForFfmpeg(authHeaders = {}) {
@@ -306,7 +317,8 @@ function probeUpstreamStream(streamUrl, authHeaders = {}, policyOpts = {}, cache
     args.push(streamUrl);
     execFile('ffprobe', args, { timeout: 5000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err || !stdout) {
-        console.warn(`[transcoder] ffprobe failed for ${streamUrl}: ${err ? err.message : 'empty output'}`);
+        const reason = err ? (err.killed ? 'timeout' : (err.signal || err.code || 'error')) : 'empty output';
+        console.warn(`[transcoder] ffprobe failed for ${redactSensitiveText(streamUrl)}: ${reason}`);
         return resolve(null);
       }
       try {
@@ -537,9 +549,14 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
       const raw = Buffer.concat(chunks);
       const isJson = String(upstreamRes.headers['content-type'] || '').includes('application/json');
       const ua = req.headers['user-agent'];
+      const authHeader = req.headers.authorization || req.headers['x-emby-authorization'] || '';
+      const clientName = extractClientName(authHeader);
       const cleanPrefix = String(routePrefix || '/jellyfin').replace(/\/+$/, '');
-      const policy = evaluateDeviceProfile(deviceProfile, ua);
+      const policy = evaluateDeviceProfile(deviceProfile, ua, authHeader);
       if (upstreamRes.statusCode !== 200 || !isJson || policy.passthrough) {
+        if (upstreamRes.statusCode === 200 && isJson && policy.passthrough && policy.source === 'local-decoder') {
+          console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} prefix=${cleanPrefix} policy=${policy.source} client="${clientName || '?'}"`);
+        }
         res.writeHead(upstreamRes.statusCode || 200, upstreamRes.headers);
         res.end(raw);
         return;
@@ -592,13 +609,13 @@ async function handlePlaybackInfo(req, res, parsedUrl, itemId, routePrefix = '/j
       const elapsedMs = Date.now() - t0;
 
       if (!analysis || (!analysis.transcodeVideo && !analysis.transcodeAudio)) {
-        console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} ms=${shortMs} prefix=${cleanPrefix} policy=${policy.source} source=${analysisSource} t=${elapsedMs}ms video=${analysis?.videoCodec || '?'} audio=${analysis?.audioCodec || '?'} ua="${shortUa}"`);
+        console.log(`[transcoder] PlaybackInfo passthrough item=${itemId} ms=${shortMs} prefix=${cleanPrefix} policy=${policy.source} source=${analysisSource} t=${elapsedMs}ms video=${analysis?.videoCodec || '?'} audio=${analysis?.audioCodec || '?'} client="${clientName || '?'}" ua="${shortUa}"`);
         res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
         res.end(raw);
         return;
       }
 
-      console.log(`[transcoder] PlaybackInfo rewrite item=${itemId} ms=${shortMs} prefix=${cleanPrefix} policy=${policy.source} source=${analysisSource} t=${elapsedMs}ms v=${analysis.videoCodec || '?'}(${analysis.transcodeVideo ? 'tx' : 'copy'}) a=${analysis.audioCodec || '?'}(${analysis.transcodeAudio ? policy.audioTarget : 'copy'}) hdr=${analysis.hdr} ua="${shortUa}"`);
+      console.log(`[transcoder] PlaybackInfo rewrite item=${itemId} ms=${shortMs} prefix=${cleanPrefix} policy=${policy.source} source=${analysisSource} t=${elapsedMs}ms v=${analysis.videoCodec || '?'}(${analysis.transcodeVideo ? 'tx' : 'copy'}) a=${analysis.audioCodec || '?'}(${analysis.transcodeAudio ? policy.audioTarget : 'copy'}) hdr=${analysis.hdr} client="${clientName || '?'}" ua="${shortUa}"`);
       const rewritten = rewritePlaybackInfoForBrowser(payload, {
         itemId,
         routePrefix: cleanPrefix,
@@ -963,6 +980,7 @@ module.exports = {
   getCachedProbe,
   getCachedVtt,
   healthSnapshot,
+  redactSensitiveText,
   setCachedProbe,
   setCachedVtt,
   shutdownAllSessions,

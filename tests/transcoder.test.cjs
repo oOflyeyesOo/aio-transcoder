@@ -14,6 +14,7 @@ const {
   buildVodPlaylist,
   createProgressParser,
   evaluateDeviceProfile,
+  extractClientName,
   extractSubtitleStreams,
   isBrowserUserAgent,
   isHdrStream,
@@ -34,6 +35,7 @@ const {
   escapeHtml,
   getCachedProbe,
   getCachedVtt,
+  redactSensitiveText,
   setCachedProbe,
   setCachedVtt,
 } = require('../src/server.js');
@@ -177,14 +179,14 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
-    assert.equal(body.version, '1.6.0');
+    assert.equal(body.version, '1.6.1');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
     assert.equal(typeof body.vttCacheSize, 'number');
 
     const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
     assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).version, '1.6.0');
+    assert.equal((await statusRes.json()).version, '1.6.1');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);
@@ -408,4 +410,26 @@ test('v1.6.0 forwards auth headers to ffmpeg, isolates multi-source rewrites, an
   assert.ok(multiRewritten.MediaSources[0].TranscodingUrl.includes('hdr=1'));
   assert.equal(multiRewritten.MediaSources[1].SupportsDirectPlay, true);
   assert.equal(multiRewritten.MediaSources[1].SupportsTranscoding, false);
+});
+
+test('v1.6.1 passes through AIOStreams Desktop via Authorization Client header and redacts secrets in logs', () => {
+  const electronUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  const desktopAuth = 'MediaBrowser Client="AIOStreams Desktop", Device="WIND", DeviceId="abc", Version="0.33.0", Token="secret-tok-value"';
+  const webAuth = 'MediaBrowser Client="AIOStreams Web", Device="Chrome", DeviceId="xyz", Version="0.33.0", Token="web-tok"';
+
+  assert.equal(extractClientName(desktopAuth), 'AIOStreams Desktop');
+  const desktopPolicy = evaluateDeviceProfile(null, electronUa, desktopAuth);
+  assert.equal(desktopPolicy.passthrough, true);
+  assert.equal(desktopPolicy.source, 'local-decoder');
+
+  // Web clients still get browser transcoding even with the same Electron/Chrome UA
+  const webPolicy = evaluateDeviceProfile(null, electronUa, webAuth);
+  assert.equal(webPolicy.passthrough, false);
+  assert.equal(webPolicy.source, 'browser');
+
+  const leaked = 'ffprobe -headers authorization: MediaBrowser Client="X", Token="super-secret" http://aiostreams:3000/stream?api_key=mykey123';
+  const cleaned = redactSensitiveText(leaked);
+  assert.equal(cleaned.includes('super-secret'), false);
+  assert.equal(cleaned.includes('mykey123'), false);
+  assert.ok(cleaned.includes('[REDACTED]'));
 });

@@ -2,6 +2,7 @@
 
 const http = require('node:http');
 const https = require('node:https');
+const dns = require('node:dns').promises;
 const net = require('node:net');
 const os = require('node:os');
 const fs = require('node:fs');
@@ -30,12 +31,27 @@ const {
   verifyStreamToken,
 } = require('./codec_policy');
 
-const SERVICE_VERSION = '1.6.1';
+const SERVICE_VERSION = '1.7.0';
 const PORT = Number(process.env.PORT || 3001);
 const UPSTREAM_URL = new URL(process.env.UPSTREAM_URL || 'http://aiostreams:3000');
 const UPSTREAM_IS_HTTPS = UPSTREAM_URL.protocol === 'https:';
 const UPSTREAM_TRANSPORT = UPSTREAM_IS_HTTPS ? https : http;
 const UPSTREAM_AGENT = new UPSTREAM_TRANSPORT.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 30000 });
+const AIOMETADATA_RAW = String(process.env.AIOMETADATA_URL || '').trim();
+let AIOMETADATA_URL = null;
+try {
+  if (AIOMETADATA_RAW) AIOMETADATA_URL = new URL(AIOMETADATA_RAW);
+} catch (_) {
+  console.warn('[aio-transcoder] Ignoring invalid AIOMETADATA_URL');
+}
+const AIOMETADATA_TRANSPORT = AIOMETADATA_URL?.protocol === 'https:' ? https : http;
+const AIOMETADATA_AGENT = AIOMETADATA_URL
+  ? new AIOMETADATA_TRANSPORT.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 30000 })
+  : null;
+const IMAGE_PROXY_ENABLED = String(process.env.TRANSCODER_PROXY_IMAGES || 'true').toLowerCase() !== 'false';
+const IMAGE_PROXY_MAX_BYTES = 10 * 1024 * 1024;
+const IMAGE_PROXY_TIMEOUT_MS = 10000;
+const JSON_REWRITE_MAX_BYTES = 4 * 1024 * 1024;
 const CACHE_ROOT = process.env.TRANSCODER_CACHE_DIR || path.join(os.tmpdir(), 'transcode-cache');
 const MAX_JOBS = Math.max(1, Number(process.env.TRANSCODER_MAX_JOBS || 2));
 const IDLE_MS = Math.max(15000, Number(process.env.TRANSCODER_IDLE_SECONDS || 60) * 1000);
@@ -479,25 +495,246 @@ function ensureTranscodeSession({
   return session;
 }
 
+function isPrivateOrLocalIp(rawIp) {
+  const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return true;
+  if (ip === '::1' || ip === '::' || ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) return true;
+  const v4 = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+  const parts = v4.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return !net.isIPv6(ip);
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+async function isAllowedImageRedirectTarget(targetUrl) {
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch (_) {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (AIOMETADATA_URL && parsed.origin === AIOMETADATA_URL.origin) return true;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
+  if (net.isIP(host)) return !isPrivateOrLocalIp(host);
+  try {
+    const records = await dns.lookup(host, { all: true, verbatim: true });
+    return records.length > 0 && records.every((r) => !isPrivateOrLocalIp(r.address));
+  } catch (_) {
+    return false;
+  }
+}
+
+function buildPosterOrigin(req) {
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!hostHeader || !/^[A-Za-z0-9.:[\]-]+$/.test(hostHeader)) return '';
+  const protoRaw = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const proto = protoRaw === 'https' || protoRaw === 'http' ? protoRaw : (req.socket?.encrypted ? 'https' : 'http');
+  return `${proto}://${hostHeader}`;
+}
+
+function rewritePosterUrlsInJson(rawText, req) {
+  if (!AIOMETADATA_URL || !rawText) return rawText;
+  const metaPort = AIOMETADATA_URL.port || (AIOMETADATA_URL.protocol === 'https:' ? '443' : '80');
+  const origin = buildPosterOrigin(req);
+  const replacement = origin ? `${origin}/poster/` : '/poster/';
+  const posterRe = new RegExp(
+    `https?:\\/\\/(?:localhost|127\\.0\\.0\\.1|aiometadata|10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|192\\.168\\.\\d{1,3}\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3}):${metaPort}\\/poster\\/`,
+    'gi'
+  );
+  return rawText.replace(posterRe, replacement);
+}
+
+function proxyToAiometadata(req, res, targetPath) {
+  if (!AIOMETADATA_URL || !AIOMETADATA_AGENT) {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ error: 'AIOMetadata proxy is not configured' }));
+  }
+  const options = {
+    hostname: AIOMETADATA_URL.hostname,
+    port: AIOMETADATA_URL.port || (AIOMETADATA_URL.protocol === 'https:' ? 443 : 80),
+    path: targetPath,
+    method: req.method,
+    agent: AIOMETADATA_AGENT,
+    headers: {
+      ...req.headers,
+      host: `${AIOMETADATA_URL.hostname}:${AIOMETADATA_URL.port || (AIOMETADATA_URL.protocol === 'https:' ? 443 : 80)}`,
+    },
+  };
+  const upstreamReq = AIOMETADATA_TRANSPORT.request(options, (upstreamRes) => {
+    const headers = { ...upstreamRes.headers };
+    const ct = String(headers['content-type'] || '').toLowerCase();
+    if (ct.startsWith('image/') || targetPath.startsWith('/poster/')) {
+      headers['access-control-allow-origin'] = '*';
+    }
+    res.writeHead(upstreamRes.statusCode || 502, headers);
+    upstreamRes.pipe(res);
+  });
+  upstreamReq.on('error', (err) => {
+    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Upstream aiometadata unreachable', detail: redactSensitiveText(err.message) }));
+  });
+  const abortUpstream = () => {
+    if (!res.writableEnded) upstreamReq.destroy();
+  };
+  req.on('aborted', abortUpstream);
+  res.on('close', abortUpstream);
+  req.pipe(upstreamReq);
+}
+
+async function fetchExternalImageSafe(initialUrl, maxRedirects = 3) {
+  let current = initialUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const allowed = await isAllowedImageRedirectTarget(current);
+    if (!allowed) return null;
+    const parsed = new URL(current);
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const outcome = await new Promise((resolve) => {
+      const req = transport.request(
+        {
+          hostname: parsed.hostname,
+          port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+          path: `${parsed.pathname}${parsed.search}`,
+          method: 'GET',
+          timeout: IMAGE_PROXY_TIMEOUT_MS,
+          headers: { 'User-Agent': 'aio-transcoder/image-proxy', Accept: 'image/*,*/*;q=0.8' },
+        },
+        (res) => {
+          const code = res.statusCode || 0;
+          if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
+            res.resume();
+            return resolve({ redirect: new URL(res.headers.location, current).toString() });
+          }
+          const ct = String(res.headers['content-type'] || '').toLowerCase();
+          if (code !== 200 || !ct.startsWith('image/')) {
+            res.resume();
+            return resolve({ fail: true });
+          }
+          const len = Number(res.headers['content-length'] || 0);
+          if (len > IMAGE_PROXY_MAX_BYTES) {
+            res.resume();
+            return resolve({ fail: true });
+          }
+          const chunks = [];
+          let total = 0;
+          res.on('data', (c) => {
+            total += c.length;
+            if (total > IMAGE_PROXY_MAX_BYTES) {
+              req.destroy();
+              return resolve({ fail: true });
+            }
+            chunks.push(c);
+          });
+          res.on('end', () => resolve({
+            status: 200,
+            headers: {
+              'content-type': res.headers['content-type'],
+              'cache-control': res.headers['cache-control'] || 'public, max-age=86400',
+              'access-control-allow-origin': '*',
+            },
+            body: Buffer.concat(chunks),
+          }));
+        }
+      );
+      req.on('timeout', () => { req.destroy(); resolve({ fail: true }); });
+      req.on('error', () => resolve({ fail: true }));
+      req.end();
+    });
+    if (outcome.redirect) {
+      current = outcome.redirect;
+      continue;
+    }
+    return outcome.status === 200 ? outcome : null;
+  }
+  return null;
+}
+
 function proxyRequest(req, res) {
+  const isGetImage = IMAGE_PROXY_ENABLED && req.method === 'GET' && /\/Items\/[^/]+\/Images\//i.test(req.url || '');
+  const isRewriteJson = Boolean(AIOMETADATA_URL) && req.method === 'GET' && /^\/jellyfin\//i.test(req.url || '') && !/\/stream(\?|$)/i.test(req.url || '');
+  const reqHeaders = {
+    ...req.headers,
+    host: req.headers.host || `${UPSTREAM_URL.hostname}:${UPSTREAM_URL.port || (UPSTREAM_IS_HTTPS ? 443 : 80)}`,
+  };
+  if (isRewriteJson) reqHeaders['accept-encoding'] = 'identity';
+
   const options = {
     hostname: UPSTREAM_URL.hostname,
     port: UPSTREAM_URL.port || (UPSTREAM_IS_HTTPS ? 443 : 80),
     path: req.url,
     method: req.method,
     agent: UPSTREAM_AGENT,
-    headers: {
-      ...req.headers,
-      host: req.headers.host || `${UPSTREAM_URL.hostname}:${UPSTREAM_URL.port || (UPSTREAM_IS_HTTPS ? 443 : 80)}`,
-    },
+    headers: reqHeaders,
   };
   const upstreamReq = UPSTREAM_TRANSPORT.request(options, (upstreamRes) => {
-    res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
+    const code = upstreamRes.statusCode || 502;
+    if (isGetImage && [301, 302, 303, 307, 308].includes(code) && upstreamRes.headers.location) {
+      const targetLoc = new URL(upstreamRes.headers.location, UPSTREAM_URL).toString();
+      upstreamRes.resume();
+      fetchExternalImageSafe(targetLoc).then((img) => {
+        if (res.writableEnded) return;
+        if (img) {
+          res.writeHead(200, { ...img.headers, 'content-length': img.body.length });
+          res.end(img.body);
+          return;
+        }
+        res.writeHead(code, upstreamRes.headers);
+        res.end();
+      });
+      return;
+    }
+
+    const ct = String(upstreamRes.headers['content-type'] || '').toLowerCase();
+    const ce = String(upstreamRes.headers['content-encoding'] || '').toLowerCase();
+    if (isRewriteJson && code === 200 && ct.includes('application/json') && (!ce || ce === 'identity')) {
+      const chunks = [];
+      let total = 0;
+      let overflow = false;
+      const onData = (c) => {
+        total += c.length;
+        if (total > JSON_REWRITE_MAX_BYTES) {
+          overflow = true;
+          upstreamRes.removeListener('data', onData);
+          const headers = { ...upstreamRes.headers };
+          res.writeHead(code, headers);
+          for (const prev of chunks) res.write(prev);
+          chunks.length = 0;
+          res.write(c);
+          upstreamRes.pipe(res);
+          return;
+        }
+        chunks.push(c);
+      };
+      upstreamRes.on('data', onData);
+      upstreamRes.on('end', () => {
+        if (overflow || res.writableEnded) return;
+        const origText = Buffer.concat(chunks).toString('utf8');
+        const nextText = rewritePosterUrlsInJson(origText, req);
+        const out = Buffer.from(nextText, 'utf8');
+        const headers = { ...upstreamRes.headers };
+        delete headers['content-length'];
+        delete headers['transfer-encoding'];
+        headers['content-length'] = out.length;
+        res.writeHead(code, headers);
+        res.end(out);
+      });
+      return;
+    }
+
+    res.writeHead(code, upstreamRes.headers);
     upstreamRes.pipe(res);
   });
   upstreamReq.on('error', (err) => {
     if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Upstream aiostreams unreachable', detail: err.message }));
+    res.end(JSON.stringify({ error: 'Upstream aiostreams unreachable', detail: redactSensitiveText(err.message) }));
   });
   const abortUpstream = () => {
     if (!res.writableEnded) upstreamReq.destroy();
@@ -913,6 +1150,14 @@ function createAppServer() {
       return res.end(renderDashboardHtml(snap));
     }
 
+    if (AIOMETADATA_URL && parsedUrl.pathname.startsWith('/poster/')) {
+      return proxyToAiometadata(req, res, `${parsedUrl.pathname}${parsedUrl.search}`);
+    }
+    if (AIOMETADATA_URL && (parsedUrl.pathname === '/aiometa' || parsedUrl.pathname.startsWith('/aiometa/'))) {
+      const stripped = parsedUrl.pathname.slice('/aiometa'.length) || '/';
+      return proxyToAiometadata(req, res, `${stripped}${parsedUrl.search}`);
+    }
+
     const jfRoute = parseJellyfinRoutePrefix(parsedUrl.pathname);
     if (jfRoute) {
       const itemId = sanitizeId(decodeURIComponent(jfRoute.itemId));
@@ -980,7 +1225,9 @@ module.exports = {
   getCachedProbe,
   getCachedVtt,
   healthSnapshot,
+  isPrivateOrLocalIp,
   redactSensitiveText,
+  rewritePosterUrlsInJson,
   setCachedProbe,
   setCachedVtt,
   shutdownAllSessions,

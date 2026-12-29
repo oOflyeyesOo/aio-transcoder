@@ -35,7 +35,9 @@ const {
   escapeHtml,
   getCachedProbe,
   getCachedVtt,
+  isPrivateOrLocalIp,
   redactSensitiveText,
+  rewritePosterUrlsInJson,
   setCachedProbe,
   setCachedVtt,
 } = require('../src/server.js');
@@ -179,14 +181,14 @@ test('HTTP server exposes /health with CPU/RAM telemetry, /transcoder/ui, and si
     const body = await res.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.service, 'aio-transcoder');
-    assert.equal(body.version, '1.6.1');
+    assert.equal(body.version, '1.7.0');
     assert.equal(typeof body.cpuLoad1m, 'number');
     assert.equal(typeof body.memFreeMb, 'number');
     assert.equal(typeof body.vttCacheSize, 'number');
 
     const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
     assert.equal(statusRes.status, 200);
-    assert.equal((await statusRes.json()).version, '1.6.1');
+    assert.equal((await statusRes.json()).version, '1.7.0');
 
     const ui = await fetch(`http://127.0.0.1:${port}/transcoder/ui`);
     assert.equal(ui.status, 200);
@@ -432,4 +434,17 @@ test('v1.6.1 passes through AIOStreams Desktop via Authorization Client header a
   assert.equal(cleaned.includes('super-secret'), false);
   assert.equal(cleaned.includes('mykey123'), false);
   assert.ok(cleaned.includes('[REDACTED]'));
+});
+
+test('v1.7.0 blocks private/local IPs in image redirect SSRF guard', () => {
+  assert.equal(isPrivateOrLocalIp('127.0.0.1'), true);
+  assert.equal(isPrivateOrLocalIp('192.168.1.79'), true);
+  assert.equal(isPrivateOrLocalIp('10.0.0.5'), true);
+  assert.equal(isPrivateOrLocalIp('172.16.0.1'), true);
+  assert.equal(isPrivateOrLocalIp('169.254.169.254'), true);
+  assert.equal(isPrivateOrLocalIp('::1'), true);
+  assert.equal(isPrivateOrLocalIp('fe80::1'), true);
+  assert.equal(isPrivateOrLocalIp('::ffff:192.168.1.79'), true);
+  assert.equal(isPrivateOrLocalIp('104.26.10.228'), false);
+  assert.equal(typeof rewritePosterUrlsInJson, 'function');
 });
